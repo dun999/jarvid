@@ -1,0 +1,26 @@
+# Dependencies & build output
+node_modules
+dist
+*.ehpk
+tsconfig.tsbuildinfo
+
+# Secrets: never commit real env files (the example is safe)
+.env
+.env.*
+!.env.example
+
+# Local runtime state (session ledger, linked Telegram chat ID)
+.cache
+
+# Local-only notes & reference material
+PITCH.md
+references/
+.claude/
+CLAUDE.local.md
+
+# Logs & OS / editor clutter
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

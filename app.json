@@ -1,0 +1,33 @@
+{
+  "package_id": "com.jarvid.defi",
+  "edition": "202601",
+  "name": "Jarvid",
+  "version": "0.1.0",
+  "min_app_version": "2.2.10",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "g2-microphone",
+      "desc": "Capture spoken DeFi routing and trading commands on Even G2 smart glasses."
+    },
+    {
+      "name": "phone-microphone",
+      "desc": "Fallback voice input through the companion mobile device."
+    },
+    {
+      "name": "network",
+      "desc": "Query live Polymarket odds, submit Hyperliquid Testnet intents, and load UI typography.",
+      "whitelist": [
+        "https://api.hyperliquid-testnet.xyz",
+        "https://gamma-api.polymarket.com",
+        "https://clob.polymarket.com",
+        "https://fonts.googleapis.com",
+        "https://fonts.gstatic.com"
+      ]
+    }
+  ],
+  "supported_languages": [
+    "en"
+  ]
+}
