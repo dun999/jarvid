@@ -82,9 +82,9 @@ const SDK_STAGES: Record<
 }`,
     previewLines: [
       'Move $10.00 to Polymarket, sir?',
-      'Hyperliquid Testnet  -->  Polymarket',
-      'Via EIP-712 usdSend ($0.00 fee, ~0.3s)',
-      '[1-Tap] Confirm & Sign   [2-Tap] Cancel',
+      'Hyperliquid  -->  Polymarket (paper)',
+      'Paper transfer, instant, $0 fee',
+      '[1-Tap] Confirm   [2-Tap] Cancel',
     ],
   },
   list: {
@@ -111,21 +111,22 @@ new ListContainerProperty({
   }),
 });`,
     previewLines: [
-      'LIVE ODDS  |  BTC 5m 02:41  |  ETH 15m 12:41',
+      'ODDS | BTC 5m 02:41',
       '> BTC 5m Up  54c',
       '  BTC 5m Down  46c',
-      '  ETH 15m Up  60c',
     ],
     isList: true,
   },
   audio: {
     step: '04',
     title: '16 kHz PCM Audio Pipeline',
-    method: 'audioControl(true, AudioInputSource.Glasses)',
+    method: 'audioControl(true, AudioInputSource.Phone)',
     summary:
-      'On 1-Tap from Home, Jarvid opens the glasses microphone stream, collects raw 16 kHz mono Int16 PCM frames via audioEvent.audioPcm, wraps them in a 44-byte RIFF WAV header, and posts to /api/stt.',
+      "On 1-Tap from Home, Jarvid opens the companion phone's microphone (the G2 glasses mic if the phone's can't open), collects raw 16 kHz mono Int16 PCM frames via audioEvent.audioPcm, wraps them in a 44-byte RIFF WAV header, and posts to /api/stt.",
     constraint: 'Outside the Even Hub WebView, Jarvid falls back cleanly to browser Web Speech API or text input.',
-    code: `await bridge.audioControl(true, AudioInputSource.Glasses);
+    code: `const opened =
+  (await bridge.audioControl(true, AudioInputSource.Phone)) ||
+  (await bridge.audioControl(true, AudioInputSource.Glasses));
 
 bridge.onEvenHubEvent((event) => {
   if (event.audioEvent?.audioPcm && isCapturing) {
@@ -264,8 +265,8 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
               Documentation
             </p>
             <p className="text-sm leading-relaxed text-[#5E5C55]">
-              How Jarvid actually works under the hood—SDK bridge, voice NLU, testnet routing, and
-              what is live versus paper-simulated.
+              How Jarvid actually works under the hood—SDK bridge, voice NLU, paper trading, and
+              what is live versus paper.
             </p>
           </div>
 
@@ -307,8 +308,8 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                 <strong className="font-medium text-[#141413]">Even Realities G2</strong> smart
                 glasses. It runs inside the Even Hub phone WebView (or standalone browser preview),
                 connects over the official Even Hub SDK to the 576×288 monochrome waveguide display,
-                and unites Hyperliquid Testnet balances with live Polymarket 5-minute market odds
-                behind a single-tap temple workflow.
+                and unites paper Hyperliquid and Polymarket balances, priced live, behind a
+                single-tap temple workflow.
               </p>
             </div>
 
@@ -330,7 +331,7 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                   <span>Local Voice + NLU</span>
                 </div>
                 <p className="text-[13px] leading-relaxed text-[#5E5C55]">
-                  16 kHz PCM frames transcribe via local ONNX Whisper Tiny EN on our Bun server and
+                  16 kHz PCM frames transcribe via local ONNX Whisper Base EN on our Bun server and
                   parse deterministically in under 1 ms.
                 </p>
               </div>
@@ -338,11 +339,11 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
               <div className="rounded-2xl bg-[#EFECE4]/70 p-5 space-y-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#141413]">
                   <ShieldCheck className="h-3.5 w-3.5 text-[#5E5C55]" />
-                  <span>Testnet & Paper Safe</span>
+                  <span>Paper Only</span>
                 </div>
                 <p className="text-[13px] leading-relaxed text-[#5E5C55]">
-                  Real EIP-712 signing on Hyperliquid Testnet plus live read-only Polymarket odds
-                  with local paper fills—zero mainnet funds at risk.
+                  Live Hyperliquid prices and Polymarket odds, with every balance, trade and bet in
+                  a local paper ledger. No wallet, no keys, no funds at risk.
                 </p>
               </div>
             </div>
@@ -546,9 +547,10 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
               <p className="max-w-2xl text-[14px] leading-[1.68] text-[#55534C]">
                 Audio from the glasses (or browser mic fallback) is transcribed locally via{' '}
                 <code className="rounded bg-[#ECE9E1] px-1.5 py-0.5 text-[12.5px] font-medium text-[#141413]">
-                  onnx-community/whisper-tiny.en
+                  onnx-community/whisper-base.en
                 </code>{' '}
-                running in WASM on the Bun server (with optional Groq/OpenAI Whisper env override).
+                on the Bun server's CPU (with optional Groq/OpenAI Whisper env override). Common
+                mishearings of trading words are corrected before parsing.
                 Once transcribed,{' '}
                 <code className="rounded bg-[#ECE9E1] px-1.5 py-0.5 text-[12.5px] font-medium text-[#141413]">
                   parseVoiceIntent()
@@ -600,15 +602,15 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
           <section id="venues" className="scroll-mt-24 space-y-6">
             <div className="space-y-2">
               <h2 className="text-2xl font-semibold tracking-[-0.02em] text-[#141413]">
-                Hyperliquid Testnet & Polymarket Feeds
+                Hyperliquid & Polymarket Feeds
               </h2>
               <p className="max-w-2xl text-[14px] leading-[1.68] text-[#55534C]">
                 The Bun backend proxy (
                 <code className="rounded bg-[#ECE9E1] px-1.5 py-0.5 text-[12.5px] font-medium text-[#141413]">
                   server/index.ts
                 </code>{' '}
-                on port 5174) isolates signing keys and CORS-sensitive API requests from the browser
-                client.
+                on port 5174) holds the paper ledgers and makes the CORS-sensitive API requests for
+                the browser client.
               </p>
             </div>
 
@@ -620,29 +622,23 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                     alt="Hyperliquid"
                     className="h-5 w-5 object-contain rounded bg-[#0D241F] p-0.5"
                   />
-                  <h3 className="text-[15px] font-semibold text-[#141413]">Hyperliquid Testnet</h3>
+                  <h3 className="text-[15px] font-semibold text-[#141413]">Hyperliquid Perps</h3>
                 </div>
                 <ul className="space-y-2 text-[13px] leading-relaxed text-[#55534C]">
                   <li>
-                    <strong className="font-medium text-[#141413]">Live State Reads:</strong> Polls{' '}
-                    <code className="text-[12px]">clearinghouseState</code>,{' '}
-                    <code className="text-[12px]">spotClearinghouseState</code>, and{' '}
-                    <code className="text-[12px]">allMids</code> on{' '}
-                    <code className="text-[12px]">api.hyperliquid-testnet.xyz</code>.
+                    <strong className="font-medium text-[#141413]">Live Prices:</strong> Reads{' '}
+                    <code className="text-[12px]">allMids</code> from{' '}
+                    <code className="text-[12px]">api.hyperliquid.xyz</code> (public, read-only).
                   </li>
                   <li>
-                    <strong className="font-medium text-[#141413]">EIP-712 Signing:</strong> Uses{' '}
-                    <code className="text-[12px]">viem</code> with domain{' '}
-                    <code className="text-[12px]">HyperliquidSignTransaction</code> (chainId{' '}
-                    <code className="text-[12px]">421614 / 0x66eee</code>) to sign{' '}
-                    <code className="text-[12px]">UsdSend</code> and{' '}
-                    <code className="text-[12px]">UsdClassTransfer</code>.
+                    <strong className="font-medium text-[#141413]">Paper Fills:</strong> Orders fill
+                    at the live mid with Hyperliquid lot sizes, a $10 minimum, 5x margin checks and
+                    one-way netting. Orders are refused if the price is not live.
                   </li>
                   <li>
-                    <strong className="font-medium text-[#141413]">Auto Spot→Perp & Reset:</strong>{' '}
-                    Automatically transfers Spot faucet USDC into Perps before{' '}
-                    <code className="text-[12px]">usdSend</code>, and supports zero-fee refunding
-                    from the local Router Vault on session reset.
+                    <strong className="font-medium text-[#141413]">Saved Ledger:</strong> Balance,
+                    positions and realized PnL persist in{' '}
+                    <code className="text-[12px]">.cache/jarvid-hl-paper.json</code> across restarts.
                   </li>
                 </ul>
               </div>
@@ -657,12 +653,11 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                 <ul className="space-y-2 text-[13px] leading-relaxed text-[#55534C]">
                   <li>
                     <strong className="font-medium text-[#141413]">
-                      Deterministic 5m / 15m Windows:
+                      Deterministic 5m Windows:
                     </strong>{' '}
-                    Computes aligned epoch timestamps to resolve active{' '}
-                    <code className="text-[12px]">btc-updown-5m-&#123;ts&#125;</code> and{' '}
-                    <code className="text-[12px]">eth-updown-15m-&#123;ts&#125;</code> markets via
-                    Gamma API.
+                    Computes aligned epoch timestamps to resolve the active{' '}
+                    <code className="text-[12px]">btc-updown-5m-&#123;ts&#125;</code> market via
+                    Gamma API. Bets are Bitcoin only.
                   </li>
                   <li>
                     <strong className="font-medium text-[#141413]">Live Midpoints:</strong> Fetches
@@ -684,12 +679,11 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
           <section id="honest-scope" className="scroll-mt-24 space-y-6">
             <div className="space-y-2">
               <h2 className="text-2xl font-semibold tracking-[-0.02em] text-[#141413]">
-                What Is Live vs. Paper-Simulated
+                What Is Live vs. Paper
               </h2>
               <p className="max-w-2xl text-[14px] leading-[1.68] text-[#55534C]">
-                Built for Track 02 of the Heads Up: Even Realities Hackathon under strict testnet
-                and paper-trading safety rules. Here is the exact boundary of what executes on live
-                networks today versus what is simulated locally.
+                Built for Track 02 of the Heads Up: Even Realities Hackathon as a paper-trading app.
+                Prices are live; money is not. Here is the exact boundary.
               </p>
             </div>
 
@@ -701,13 +695,12 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                 </div>
                 <ul className="space-y-2.5 text-[13px] leading-relaxed text-[#46443F]">
                   <li>
-                    Real Hyperliquid Testnet balances, open ETH-PERP position, and on-chain{' '}
-                    <code className="text-[12px]">usdSend</code> transfers between our funded
-                    testnet Trader and Router Vault wallets.
+                    Real live Hyperliquid mainnet mid prices for ETH and BTC perps, used to fill and
+                    mark every paper position.
                   </li>
                   <li>
-                    Real live Polymarket Gamma event resolution and CLOB midpoint pricing for 5m
-                    BTC, 15m ETH, and high-volume featured markets.
+                    Real live Polymarket Gamma event resolution and CLOB midpoint pricing for the
+                    Bitcoin 5-minute Up/Down market.
                   </li>
                   <li>
                     Real <code className="text-[12px]">@evenrealities/even_hub_sdk@0.0.16</code>{' '}
@@ -716,7 +709,7 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                     <code className="text-[12px]">evenhub-simulator@0.9.5</code>.
                   </li>
                   <li>
-                    Real local WASM Whisper Tiny EN transcription and deterministic intent parsing
+                    Real local ONNX Whisper Base EN transcription and deterministic intent parsing
                     covered by automated unit tests.
                   </li>
                 </ul>
@@ -725,14 +718,18 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
               <div className="rounded-2xl bg-[#EFECE4]/50 p-6 space-y-3.5">
                 <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.06em] text-[#6E6C64]">
                   <Layers className="h-3.5 w-3.5" />
-                  <span>Simulated / Hackathon Scope</span>
+                  <span>Paper / Hackathon Scope</span>
                 </div>
                 <ul className="space-y-2.5 text-[13px] leading-relaxed text-[#55534C]">
                   <li>
-                    <strong className="font-medium text-[#141413]">Cross-Venue Credit:</strong>{' '}
-                    There is no mainnet bridge. After Testnet{' '}
-                    <code className="text-[12px]">usdSend</code> settles to our Router Vault, the
-                    corresponding USDC is credited to the local Polymarket paper balance.
+                    <strong className="font-medium text-[#141413]">Hyperliquid Trades:</strong>{' '}
+                    Balance, perp fills and PnL run in a local paper ledger. Nothing is signed or
+                    sent to Hyperliquid.
+                  </li>
+                  <li>
+                    <strong className="font-medium text-[#141413]">Cross-Venue Moves:</strong>{' '}
+                    Moving funds debits the Hyperliquid paper balance and credits the Polymarket
+                    paper balance. There is no bridge.
                   </li>
                   <li>
                     <strong className="font-medium text-[#141413]">Polymarket Orders:</strong>{' '}
@@ -745,9 +742,8 @@ export const DocsPage: React.FC<DocsPageProps> = ({ onBackToStudio }) => {
                     physical G2 pairing has not been field-tested yet.
                   </li>
                   <li>
-                    <strong className="font-medium text-[#141413]">Key Custody:</strong> Demo
-                    testnet keys live in local <code className="text-[12px]">.env</code> on the
-                    Bun proxy. Multi-user production requires per-user wallet signing.
+                    <strong className="font-medium text-[#141413]">No Wallets:</strong> Jarvid holds
+                    no keys. Real trading would need per-user wallet signing.
                   </li>
                 </ul>
               </div>

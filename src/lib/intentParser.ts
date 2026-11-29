@@ -1,4 +1,5 @@
 import type { HudScreen, VoiceIntent } from '../types';
+import { fixMisheardTerms } from './speechFixes';
 
 export interface VoiceParseContext {
   hudScreen?: HudScreen;
@@ -78,6 +79,7 @@ function normalizeSpokenNumbers(text: string): string {
 function normalizeWrittenAmounts(text: string): string {
   return text
     .replace(/(\d),(?=\d{3}\b)/g, '$1')
+    .replace(/\b(\d+)\.0+\b/g, '$1')
     .replace(/\$\s*(\d+(?:\.\d+)?)\s*k\b/gi, (_, n: string) => `$${Math.round(parseFloat(n) * 1000)}`);
 }
 
@@ -122,7 +124,7 @@ function extractDollarAmount(text: string, fallback = 10): number {
 }
 
 export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext): VoiceIntent {
-  const cleaned = rawInput.trim();
+  const cleaned = fixMisheardTerms(rawInput);
   if (!cleaned) return { type: 'UNKNOWN', raw: '' };
 
   const lower = cleaned
@@ -131,7 +133,14 @@ export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext):
     .replace(/[.,!?/:;-]/g, ' ')
     .replace(/\bh\s+l\b/g, 'hl')
     .replace(/\s+/g, ' ')
+    // Tickers as speech-to-text writes them: "E.T.H." / "e t h", "ETHUP", "ether"
+    .replace(/\be t h\b/g, 'eth')
+    .replace(/\bb t c\b/g, 'btc')
+    .replace(/\b(eth|btc)(up|down)\b/g, '$1 $2')
+    .replace(/\bether\b/g, 'eth')
     .trim();
+  const directionSaid = /\b(up|higher|down|lower|drop|fall)\b/.test(lower);
+  const saidDirection: 'UP' | 'DOWN' = /\b(down|lower|drop|fall|short)\b/.test(lower) ? 'DOWN' : 'UP';
 
   const screen = context?.hudScreen;
   const isOnConfirmScreen =
@@ -181,16 +190,22 @@ export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext):
 
   if (screen === 'LIVE_ODDS') {
     if (/^(buy it|take it|take this|take this one|bet it|bet this|put it on)$/.test(lower)) {
-      return { type: 'PLACE_BET', amountUsd: 10, marketQuery: 'selected', direction: 'UP' };
+      return { type: 'PLACE_BET', amountUsd: 10, marketQuery: 'selected', direction: 'UP', directionSaid: false };
     }
     const bareOrDollar = extractExplicitDollarAmount(cleaned);
     if (
       bareOrDollar !== null &&
-      !/\b(hl|hyperliquid|poly|polymarket|btc|bitcoin|eth|ethereum|psg|roma|rome|route|withdraw|deposit|move|transfer)\b/.test(
+      !/\b(hl|hyperliquid|poly|polymarket|btc|bitcoin|eth|ethereum|route|withdraw|deposit|move|transfer)\b/.test(
         lower
       )
     ) {
-      return { type: 'PLACE_BET', amountUsd: bareOrDollar, marketQuery: 'selected', direction: 'UP' };
+      return {
+        type: 'PLACE_BET',
+        amountUsd: bareOrDollar,
+        marketQuery: 'selected',
+        direction: saidDirection,
+        directionSaid,
+      };
     }
   }
 
@@ -231,7 +246,13 @@ export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext):
     (isStrictRouteVerb && (mentionsHl || mentionsPoly)) ||
     /\b(top up|refill)\b/.test(lower) ||
     (isSoftRouteVerb && (mentionsHl || mentionsPoly) && !isBetVerb) ||
-    (mentionsHl && mentionsPoly && /\bto\b/.test(lower));
+    // "$50 from Hyperliquid to Polymarket", even when the "to" was swallowed by speech-to-text
+    (mentionsHl && mentionsPoly && /\b(to|from|into)\b/.test(lower)) ||
+    // "$20 to Polymarket" with the verb lost: an amount sent to a venue, not a bet on an asset
+    (/\d/.test(lower) &&
+      /\b(to|into)\s+(poly|polymarket|poly market|polly market)\b/.test(lower) &&
+      !isBetVerb &&
+      !/\b(btc|bitcoin|eth|ethereum|up|down)\b/.test(lower));
 
   if (looksLikeRoute) {
     const amountUsd = extractDollarAmount(cleaned, 10);
@@ -258,7 +279,7 @@ export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext):
     return { type: 'SETTLE_BETS' };
   }
 
-  // 5. Hyperliquid Testnet Perp Write Commands (Open LONG/SHORT or CLOSE perp)
+  // 5. Hyperliquid paper perp write commands (Open LONG/SHORT or CLOSE perp)
   const mentionsPerpCue = /\b(perp|perps|hyperliquid|hl|hyper liquid)\b/.test(lower);
   const mentionsTimeWindow = /\b(\d+|five|fifteen)\s*(?:min(?:ute)?s?|m)\b/.test(lower);
   const perpCoin: 'ETH' | 'BTC' = /\b(btc|bitcoin)\b/.test(lower) ? 'BTC' : 'ETH';
@@ -332,7 +353,7 @@ export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext):
   }
 
   // 10. Placing a Polymarket bet: "place $10 on btc, 5 minutes the prices will go up", "put $10 on btc"
-  const mentionsAsset = /\b(btc|bitcoin|eth|ethereum|psg|roma|rome)\b/.test(lower);
+  const mentionsAsset = /\b(btc|bitcoin|eth|ethereum)\b/.test(lower);
   const mentionsDirection = /\b(go up|goes up|will go up|up|higher|down|go down|lower)\b/.test(
     lower
   );
@@ -340,25 +361,18 @@ export function parseVoiceIntent(rawInput: string, context?: VoiceParseContext):
   if (isBetVerb || (mentionsAsset && mentionsDirection)) {
     const amountUsd = extractDollarAmount(cleaned, 10);
 
-    let marketQuery: 'btc' | 'eth' | 'psg' | 'selected' = 'selected';
+    let marketQuery: 'btc' | 'eth' | 'selected' = 'selected';
     if (/\b(btc|bitcoin)\b/.test(lower)) marketQuery = 'btc';
     else if (/\b(eth|ethereum)\b/.test(lower)) marketQuery = 'eth';
-    else if (/\b(psg|roma|rome)\b/.test(lower)) marketQuery = 'psg';
 
-    let direction: 'UP' | 'DOWN' | 'YES' = 'UP';
-    if (/\b(down|lower|drop|fall|short)\b/.test(lower)) {
-      direction = 'DOWN';
-    } else if (marketQuery === 'psg') {
-      direction = 'YES';
-    } else {
-      direction = 'UP';
-    }
+    const direction: 'UP' | 'DOWN' = /\b(down|lower|drop|fall|short)\b/.test(lower) ? 'DOWN' : 'UP';
 
     return {
       type: 'PLACE_BET',
       amountUsd,
       marketQuery,
       direction,
+      directionSaid,
     };
   }
 

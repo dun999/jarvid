@@ -2,7 +2,7 @@
  * Telegram Bot integration for Jarvid Even G2.
  *
  * Activates when TELEGRAM_BOT_TOKEN is set in .env.
- * - Push: Sends execution receipts (HL testnet perps, routes, Polymarket paper fills/settlements).
+ * - Push: Sends execution receipts (paper HL perps, routes, Polymarket paper fills/settlements).
  * - Pull: Polls inbound messages. Trade calls from linked chats surface on the Even G2 HUD as a
  *         ready ticket (1-Tap review, 1-Tap execute). /portfolio and /odds answer the owner chat only.
  *
@@ -253,7 +253,7 @@ export function startTelegramPolling(handlers: {
             'Bot Ready',
             [
               '/portfolio — Live Hyperliquid + Polymarket snapshot',
-              '/odds — Live 5m BTC & 15m ETH Polymarket midpoints',
+              '/odds — Live Polymarket odds for Bitcoin Up/Down (5 minutes)',
               'Or send any trade intent (e.g. "Long $20 ETH on HL") to stage it on Even G2.',
             ],
             chatId

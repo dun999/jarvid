@@ -11,7 +11,7 @@ import type {
 } from '../types';
 import {
   apiUrl,
-  fetchHyperliquidStateWithFallback,
+  fetchHyperliquidState,
   fetchPolymarketMarketsWithFallback,
   fetchServerPortfolioStateSafe,
   fetchTelegramStatusSafe,
@@ -58,16 +58,15 @@ interface JarvidState {
   jarvidGreeting: string;
   greetingIndex: number;
   greetingPinnedUntilMs: number;
+  // Short prompt pinned in the Live Odds header (e.g. "which market?"), until untilMs
+  oddsPrompt: { text: string; untilMs: number } | null;
 
   // Navigation cursors for G2 ListContainerProperty & multi-position cycling
   listCursor: number;
   positionIndex: number;
   selectedPositionVenue: 'hyperliquid' | 'polymarket';
 
-  // Hyperliquid Testnet state
-  hlTraderAddress: string;
-  hlRouterAddress: string;
-  isHlFundedOnChain: boolean;
+  // Hyperliquid paper account, mirrored from the API server (the server owns the ledger)
   hasLoadedHlState: boolean;
   hlBalanceUsd: number;
   hlWithdrawableUsd: number;
@@ -136,7 +135,6 @@ const PAPER_LEDGER_KEY = 'jarvid:paper-ledger:v1';
 interface PersistedPaperLedger {
   polyBalanceUsd: number;
   realizedPolyPnl: number;
-  realizedHlPnl: number;
   updatedAtMs: number;
   polyPositions: PolymarketPosition[];
   dismissedTelegramAlertId: number;
@@ -146,7 +144,6 @@ function loadPersistedPaperLedger(): PersistedPaperLedger {
   const defaults: PersistedPaperLedger = {
     polyBalanceUsd: INITIAL_POLY_BALANCE,
     realizedPolyPnl: 0,
-    realizedHlPnl: 0,
     updatedAtMs: 0,
     polyPositions: [],
     dismissedTelegramAlertId: 0,
@@ -164,10 +161,6 @@ function loadPersistedPaperLedger(): PersistedPaperLedger {
       realizedPolyPnl:
         typeof parsed.realizedPolyPnl === 'number' && Number.isFinite(parsed.realizedPolyPnl)
           ? roundUsd(parsed.realizedPolyPnl)
-          : 0,
-      realizedHlPnl:
-        typeof parsed.realizedHlPnl === 'number' && Number.isFinite(parsed.realizedHlPnl)
-          ? roundUsd(parsed.realizedHlPnl)
           : 0,
       updatedAtMs:
         typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
@@ -222,15 +215,9 @@ export function describeTradeCall(text: string): string | null {
     case 'CLOSE_PERP':
       return `CLOSE ${intent.coin}-PERP | HL`;
     case 'PLACE_BET': {
-      const market =
-        intent.marketQuery === 'btc'
-          ? 'BTC 5m'
-          : intent.marketQuery === 'eth'
-            ? 'ETH 15m'
-            : intent.marketQuery === 'psg'
-              ? 'PSG'
-              : 'top market';
-      return `BET ${formatUsdShort(intent.amountUsd)} ${market} ${intent.direction} | PM`;
+      // Only a Bitcoin bet is a ticket: no asset means no guess, and there is no ETH market
+      if (intent.marketQuery !== 'btc') return null;
+      return `BET ${formatUsdShort(intent.amountUsd)} BTC 5m ${intent.direction} | PM`;
     }
     case 'ROUTE_FUNDS':
       // Reverse routing is not enabled, so it is not presented as an actionable call
@@ -263,14 +250,14 @@ function buildRouteSteps(amountUsd: number): RouteStepStatus[] {
   return [
     {
       step: 1,
-      label: 'Sign EIP-712 usdSend',
-      detail: `Hyperliquid Testnet (0x66eee) · $${amountUsd.toFixed(2)} USDC`,
+      label: 'Debit Hyperliquid paper balance',
+      detail: `-$${amountUsd.toFixed(2)} paper USDC`,
       status: 'pending',
     },
     {
       step: 2,
-      label: 'Intent Router Settlement',
-      detail: 'Instant zero-fee L1 transfer (~300ms)',
+      label: 'Paper transfer',
+      detail: 'Instant, $0.00 fee',
       status: 'pending',
     },
     {
@@ -336,14 +323,8 @@ export function computePortfolioTotals(state: {
   const openHlPnl = roundUsd(state.hlPositions.reduce((sum, p) => sum + p.unrealizedPnl, 0));
   const realizedHlPnl = roundUsd(state.realizedHlPnl ?? 0);
   const hlPnl = roundUsd(openHlPnl + realizedHlPnl);
-  // Real Hyperliquid on-chain positions already have their unrealizedPnl reflected inside
-  // marginSummary.accountValue (hlBalanceUsd). Only simulated fallback positions sit outside it.
-  const simHlPnl = roundUsd(
-    state.hlPositions
-      .filter((p) => p.isSimulatedFallback)
-      .reduce((sum, p) => sum + p.unrealizedPnl, 0)
-  );
-  const hlEquity = roundUsd(Math.max(0, state.hlBalanceUsd + simHlPnl));
+  // hlBalanceUsd is paper cash; open PnL sits on top of it
+  const hlEquity = roundUsd(Math.max(0, state.hlBalanceUsd + openHlPnl));
 
   const polyValue = roundUsd(state.polyPositions.reduce((sum, p) => sum + p.currentValueUsd, 0));
   const openPolyPnl = roundUsd(state.polyPositions.reduce((sum, p) => sum + p.unrealizedPnl, 0));
@@ -431,8 +412,8 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
         mode: 'TEXT',
         lines: [
           `ROUTE | $${state.pendingRouteUsd.toFixed(2)} -> Polymarket`,
-          `Hyperliquid Testnet -> Polymarket`,
-          clip(state.statusBanner || `EIP-712 usdSend ($0 fee, ~0.3s)`, 38),
+          `Hyperliquid -> Polymarket (paper)`,
+          clip(state.statusBanner || `Paper transfer, instant, $0 fee`, 38),
           `[1-Tap] Confirm  [2-Tap] Cancel`,
         ],
       };
@@ -470,10 +451,9 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
       // 2-container layout: compact <=34-char header updates flicker-free via textContainerUpgrade;
       // list rows hold market labels + cents so scrolling cursor is never reset on timer ticks.
       const btcMkt = state.markets.find((m) => m.category === 'CRYPTO_5M');
-      const ethMkt = state.markets.find((m) => m.category === 'CRYPTO_15M');
       const headerParts = ['ODDS'];
-      if (btcMkt?.closesAtSec) headerParts.push(`BTC ${formatCountdown(btcMkt.closesAtSec)}`);
-      if (ethMkt?.closesAtSec) headerParts.push(`ETH ${formatCountdown(ethMkt.closesAtSec)}`);
+      if (btcMkt?.closesAtSec) headerParts.push(`BTC 5m ${formatCountdown(btcMkt.closesAtSec)}`);
+      const prompt = state.oddsPrompt && Date.now() < state.oddsPrompt.untilMs ? state.oddsPrompt.text : null;
       // Fallback (non-live) odds are flagged SIM so simulated prices are never mistaken for the CLOB
       const items = state.markets.map(
         (m) => `${m.shortLabel}  ${m.priceCents}c${m.isLiveFeed ? '' : ' SIM'}`
@@ -481,7 +461,7 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
 
       return {
         mode: 'LIST',
-        headerText: headerParts.join(' | '),
+        headerText: prompt ?? headerParts.join(' | '),
         items: items.length > 0 ? items : ['Loading live Polymarket odds...'],
         selectedIndex: state.listCursor,
         interactiveTextScroll: true,
@@ -516,19 +496,13 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
       const actionLine =
         perp.side === 'CLOSE'
           ? `Close @ ~$${perp.estPx.toFixed(2)} (reduce-only)`
-          : `$${perp.notionalUsd.toFixed(2)} @ ~$${perp.estPx.toFixed(2)} IOC`;
+          : `$${perp.notionalUsd.toFixed(2)} @ ~$${perp.estPx.toFixed(2)} market`;
       return {
         mode: 'TEXT',
         lines: [
           `HL PERP | ${perp.side} ${perp.coin}-PERP`,
           actionLine,
-          clip(
-            state.statusBanner ||
-              (state.isHlFundedOnChain
-                ? `EIP-712 order on HL Testnet`
-                : `Signed Testnet paper perp`),
-            38
-          ),
+          clip(state.statusBanner || `Paper fill at the live HL price`, 38),
           `[1-Tap] Execute  [2-Tap] Cancel`,
         ],
       };
@@ -547,7 +521,7 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
           : polyPos?.label;
       const items = [
         hlPos
-          ? `Hyperliquid (${hlSummaryLabel} ${sign(totals.hlPnl)} USD${hlPos.isSimulatedFallback ? ' SIM' : ''})`
+          ? `Hyperliquid (${hlSummaryLabel} ${sign(totals.hlPnl)} USD)`
           : `Hyperliquid ($${totals.hlEquity.toFixed(2)})`,
         polyPos
           ? `Polymarket (${polySummaryLabel} ${sign(totals.polyPnl)} USD)`
@@ -568,13 +542,12 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
         const list = state.hlPositions;
         const idx = list.length > 0 ? Math.min(state.positionIndex, list.length - 1) : 0;
         const p = list[idx];
-        const simTag = p?.isSimulatedFallback ? ' SIM' : '';
         const paging = list.length > 1 ? ` ${idx + 1}/${list.length}` : '';
         return {
           mode: 'TEXT',
           lines: p
             ? [
-                clip(`HL | ${p.coin} ${p.side} ${p.leverage}x${simTag}${paging}`, 34),
+                clip(`HL | ${p.coin} ${p.side} ${p.leverage}x${paging}`, 34),
                 `Entry $${p.entryPx.toFixed(1)} | Mark $${p.markPx.toFixed(1)}`,
                 `PnL ${sign(p.unrealizedPnl)} USD (${sign(p.roePct)}%)`,
                 list.length > 1
@@ -582,7 +555,7 @@ export function buildHudPayload(state: JarvidState): HudRenderPayload {
                   : `[Swipe] Card [1-Tap] Close [2-Tap] Home`,
               ]
             : [
-                `HL | TESTNET ACCOUNT`,
+                `HL | PAPER ACCOUNT`,
                 `Withdrawable: $${state.hlWithdrawableUsd.toFixed(2)} USDC`,
                 `No open perpetual positions`,
                 `[Swipe] Card [1-Tap] Long [2-Tap] Home`,
@@ -690,7 +663,6 @@ function persistAndSyncPaperLedger(
   savePersistedPaperLedger({
     polyBalanceUsd: s.polyBalanceUsd,
     realizedPolyPnl: s.realizedPolyPnl,
-    realizedHlPnl: s.realizedHlPnl,
     updatedAtMs,
     polyPositions: s.polyPositions,
     dismissedTelegramAlertId: s.dismissedTelegramAlertId,
@@ -698,13 +670,66 @@ function persistAndSyncPaperLedger(
   void syncPortfolioSnapshotSafe({
     balanceUsd: s.polyBalanceUsd,
     realizedPnl: s.realizedPolyPnl,
-    realizedHlPnl: s.realizedHlPnl,
     updatedAtMs,
     positions: s.polyPositions,
   });
 }
 
+type ServerPaperLedger = NonNullable<Awaited<ReturnType<typeof fetchServerPortfolioStateSafe>>>;
+
+function ledgerPositionIds(positions: PolymarketPosition[]): string {
+  return positions.map((p) => p.id).join('|');
+}
+
+/**
+ * The API server holds the shared copy of the Polymarket paper ledger. Every browser tab,
+ * simulator and glasses WebView keeps a local copy and reconciles with the server on each
+ * refresh: the most recently changed copy wins, and on a tie the server's copy wins, so every
+ * screen converges on the same unified balance.
+ */
+export function reconcilePaperLedgerWithServer(
+  get: () => JarvidState,
+  set: (partial: Partial<JarvidState>) => void,
+  server: ServerPaperLedger | null
+): 'adopted' | 'pushed' | 'same' {
+  if (!server) return 'same';
+  const cur = get();
+  if (cur.ledgerUpdatedAtMs > server.updatedAtMs) {
+    persistAndSyncPaperLedger(get, set, false);
+    return 'pushed';
+  }
+  const differs =
+    roundUsd(server.balanceUsd) !== roundUsd(cur.polyBalanceUsd) ||
+    roundUsd(server.realizedPnl) !== roundUsd(cur.realizedPolyPnl) ||
+    ledgerPositionIds(server.positions) !== ledgerPositionIds(cur.polyPositions);
+  if (server.updatedAtMs === cur.ledgerUpdatedAtMs && !differs) return 'same';
+
+  set({
+    polyBalanceUsd: server.balanceUsd,
+    realizedPolyPnl: server.realizedPnl,
+    polyPositions: server.positions,
+    ledgerUpdatedAtMs: server.updatedAtMs,
+    // Re-derive the ROI baseline from the adopted ledger so every screen shows the same %
+    initialUnifiedBaselineUsd: null,
+  });
+  savePersistedPaperLedger({
+    polyBalanceUsd: server.balanceUsd,
+    realizedPolyPnl: server.realizedPnl,
+    updatedAtMs: server.updatedAtMs,
+    polyPositions: server.positions,
+    dismissedTelegramAlertId: cur.dismissedTelegramAlertId,
+  });
+  return 'adopted';
+}
+
 const initialLedger = loadPersistedPaperLedger();
+
+/** Realized Hyperliquid PnL comes only from the server's Hyperliquid paper ledger. */
+function realizedHlPnlFrom(hlState: { realizedPnlUsd?: unknown } | null | undefined, fallback: number) {
+  return typeof hlState?.realizedPnlUsd === 'number' && Number.isFinite(hlState.realizedPnlUsd)
+    ? roundUsd(hlState.realizedPnlUsd)
+    : fallback;
+}
 
 function screenToReturnTo(state: { screenBeforeListening: HudScreen }): HudScreen {
   return state.screenBeforeListening === 'LISTENING' ? 'HOME' : state.screenBeforeListening;
@@ -724,20 +749,16 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
   jarvidGreeting: getTimeAwareGreetings()[0],
   greetingIndex: 0,
   greetingPinnedUntilMs: 0,
+  oddsPrompt: null,
 
   listCursor: 0,
   positionIndex: 0,
   selectedPositionVenue: 'hyperliquid',
 
-  // Replaced by the backend's configured wallets on first sync. VITE_HL_* only matter for a
-  // standalone .ehpk that reads Hyperliquid directly without the backend.
-  hlTraderAddress: String((import.meta as any).env?.VITE_HL_TRADER_ADDRESS || ''),
-  hlRouterAddress: String((import.meta as any).env?.VITE_HL_ROUTER_ADDRESS || ''),
-  isHlFundedOnChain: false,
   hasLoadedHlState: false,
   hlBalanceUsd: 150.0,
   hlWithdrawableUsd: 150.0,
-  realizedHlPnl: initialLedger.realizedHlPnl,
+  realizedHlPnl: 0,
   hlPositions: [],
   ethMidPx: 2650,
   btcMidPx: 94500,
@@ -772,27 +793,7 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
   initApp: async () => {
     // Reconcile against canonical server session ledger BEFORE syncing so fresh tabs / simulator
     // WebViews adopt routed Polymarket funds instead of clobbering server state with default $2.00
-    const serverPortfolio = await fetchServerPortfolioStateSafe();
-    const cur = get();
-    if (serverPortfolio && serverPortfolio.updatedAtMs > cur.ledgerUpdatedAtMs) {
-      set({
-        polyBalanceUsd: serverPortfolio.balanceUsd,
-        realizedPolyPnl: serverPortfolio.realizedPnl,
-        realizedHlPnl: serverPortfolio.realizedHlPnl,
-        polyPositions: serverPortfolio.positions,
-        ledgerUpdatedAtMs: serverPortfolio.updatedAtMs,
-      });
-      savePersistedPaperLedger({
-        polyBalanceUsd: serverPortfolio.balanceUsd,
-        realizedPolyPnl: serverPortfolio.realizedPnl,
-        realizedHlPnl: serverPortfolio.realizedHlPnl,
-        updatedAtMs: serverPortfolio.updatedAtMs,
-        polyPositions: serverPortfolio.positions,
-        dismissedTelegramAlertId: cur.dismissedTelegramAlertId,
-      });
-    } else if (cur.ledgerUpdatedAtMs > 0 || !serverPortfolio || serverPortfolio.updatedAtMs === 0) {
-      persistAndSyncPaperLedger(get, set, false);
-    }
+    reconcilePaperLedgerWithServer(get, set, await fetchServerPortfolioStateSafe());
     await get().refreshLiveFeeds();
     const initialPayload = buildHudPayload(get());
     await evenBridge.init(
@@ -866,10 +867,8 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
         (p) => p.closesAtSec && nowSecPre >= p.closesAtSec + 10 && p.slug
       );
 
-      const [hlOutcome, polyOutcome, tgOutcome, resolutionEntries] = await Promise.all([
-        fetchHyperliquidStateWithFallback(curState.hlTraderAddress, curState.hlRouterAddress).catch(
-          () => null
-        ),
+      const [hlOutcome, polyOutcome, tgOutcome, resolutionEntries, serverLedger] = await Promise.all([
+        fetchHyperliquidState().catch(() => null),
         fetchPolymarketMarketsWithFallback().catch(() => null),
         fetchTelegramStatusSafe().catch(() => null),
         Promise.all(
@@ -878,7 +877,13 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
             return [p.id, res] as const;
           })
         ),
+        fetchServerPortfolioStateSafe().catch(() => null),
       ]);
+
+      // Pick up bets, routes and resets made on any other screen (another browser, the simulator)
+      if (startedEpoch === stateEpoch) {
+        reconcilePaperLedgerWithServer(get, set, serverLedger);
+      }
 
       const hlPayload = hlOutcome;
       const nextMarketsFromApi = polyOutcome;
@@ -894,18 +899,7 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
       set((s) => {
         const nextMarkets: PolymarketMarket[] = nextMarketsFromApi ?? s.markets;
         const allowHlOverwrite = startedEpoch === stateEpoch;
-        // Do not let a transient backend timeout (direct browser fallback with unfunded hardcoded $150)
-        // overwrite an already-active backend paper ledger
-        const ignoreTransientDirectPaperFallback = Boolean(
-          hlPayload &&
-            !hlPayload.viaBackend &&
-            !hlPayload.state.isFundedOnChain &&
-            s.backendConnected &&
-            s.hasLoadedHlState &&
-            !s.isHlFundedOnChain
-        );
-        const hlState =
-          allowHlOverwrite && !ignoreTransientDirectPaperFallback ? (hlPayload?.state ?? null) : null;
+        const hlState = allowHlOverwrite ? hlPayload : null;
 
         let nextPolyBalance = s.polyBalanceUsd;
         let nextRealizedPolyPnl = s.realizedPolyPnl;
@@ -954,11 +948,7 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
           ? (hlState.withdrawableUsd ?? hlState.usdcBalance)
           : s.hlWithdrawableUsd;
         const nextHlPositions: HyperliquidPosition[] = hlState ? hlState.positions : s.hlPositions;
-        const nextIsHlFunded = hlState ? hlState.isFundedOnChain : s.isHlFundedOnChain;
-        const nextRealizedHlPnl =
-          hlState && !hlState.isFundedOnChain && typeof hlState.realizedPnlUsd === 'number'
-            ? roundUsd(hlState.realizedPnlUsd)
-            : s.realizedHlPnl;
+        const nextRealizedHlPnl = hlState ? roundUsd(hlState.realizedPnlUsd) : s.realizedHlPnl;
         const nextHasLoadedHl = Boolean(hlState) || s.hasLoadedHlState;
 
         const computed = computePortfolioTotals({
@@ -971,23 +961,17 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
           initialUnifiedBaselineUsd: null,
         });
 
-        // Never latch initialUnifiedBaselineUsd before a real Hyperliquid fetch has succeeded,
-        // and re-baseline cleanly if the account transitions between paper sim & on-chain funded mode.
-        const switchedFundingMode = Boolean(
-          hlState && s.hasLoadedHlState && s.isHlFundedOnChain !== hlState.isFundedOnChain
-        );
+        // Never latch initialUnifiedBaselineUsd before a Hyperliquid fetch has succeeded
         const baseline = !nextHasLoadedHl
           ? null
-          : switchedFundingMode || s.initialUnifiedBaselineUsd === null
+          : s.initialUnifiedBaselineUsd === null
             ? Math.max(1, roundUsd(computed.unifiedUsd - computed.totalLivePnl))
             : s.initialUnifiedBaselineUsd;
 
         return {
-          backendConnected: hlPayload ? hlPayload.viaBackend : s.backendConnected,
+          // The paper ledger lives on the API server, so no Hyperliquid answer means no server
+          backendConnected: Boolean(hlPayload),
           markets: nextMarkets,
-          hlTraderAddress: hlState?.traderAddress ?? s.hlTraderAddress,
-          hlRouterAddress: hlState?.routerAddress ?? s.hlRouterAddress,
-          isHlFundedOnChain: nextIsHlFunded,
           hasLoadedHlState: nextHasLoadedHl,
           hlBalanceUsd: nextHlBalance,
           hlWithdrawableUsd: nextHlWithdrawable,
@@ -1235,7 +1219,7 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
             jarvidGreeting: 'Only HL -> Polymarket routing is live.',
             greetingPinnedUntilMs: Date.now() + 14000,
             statusBanner:
-              'Reverse routing (Polymarket → Hyperliquid) is not enabled in this testnet demo.',
+              'Reverse routing (Polymarket → Hyperliquid) is not enabled yet.',
           });
           syncHud(get);
           return;
@@ -1253,16 +1237,13 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
 
       case 'CHECK_PRICE': {
         const btcUp = state.markets.find((m) => m.shortLabel.toLowerCase().includes('btc 5m up'));
-        const ethUp = state.markets.find((m) => m.shortLabel.toLowerCase().includes('eth 15m up'));
         let reply: string;
         if (intent.asset === 'BTC') {
           reply = btcUp
             ? `BTC $${Math.round(state.btcMidPx).toLocaleString()} | 5m Up ${btcUp.priceCents}c`
-            : `BTC $${Math.round(state.btcMidPx).toLocaleString()} on HL Testnet`;
+            : `BTC $${Math.round(state.btcMidPx).toLocaleString()} on Hyperliquid`;
         } else if (intent.asset === 'ETH') {
-          reply = ethUp
-            ? `ETH $${state.ethMidPx.toFixed(0)} | 15m Up ${ethUp.priceCents}c`
-            : `ETH $${state.ethMidPx.toFixed(0)} on HL Testnet`;
+          reply = `ETH $${state.ethMidPx.toFixed(0)} on Hyperliquid`;
         } else {
           reply = `BTC $${Math.round(state.btcMidPx).toLocaleString()} | ETH $${state.ethMidPx.toFixed(0)}`;
         }
@@ -1297,14 +1278,14 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
             routeSteps: [
               {
                 step: 1,
-                label: 'Sign EIP-712 usdSend',
-                detail: `Hyperliquid Testnet (0x66eee) · $${clampedUsd.toFixed(2)} USDC`,
+                label: 'Debit Hyperliquid paper balance',
+                detail: `-$${clampedUsd.toFixed(2)} paper USDC`,
                 status: 'pending',
               },
               {
                 step: 2,
-                label: 'Intent Router Settlement',
-                detail: 'Instant zero-fee L1 transfer (~300ms)',
+                label: 'Paper transfer',
+                detail: 'Instant, $0.00 fee',
                 status: 'pending',
               },
               {
@@ -1362,35 +1343,36 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
                 : m.shortLabel.toLowerCase().includes('up'))
           );
         } else if (intent.marketQuery === 'eth') {
-          targetMarket = markets.find(
-            (m) =>
-              m.shortLabel.toLowerCase().includes('eth') &&
-              (wantDown
-                ? m.shortLabel.toLowerCase().includes('down')
-                : m.shortLabel.toLowerCase().includes('up'))
-          );
-        } else if (intent.marketQuery === 'psg') {
-          targetMarket = markets.find(
-            (m) =>
-              m.shortLabel.toLowerCase().includes('psg') ||
-              m.title.toLowerCase().includes('psg')
-          );
-          if (!targetMarket) {
-            set({
-              hudScreen: 'LIVE_ODDS',
-              listCursor: 0,
-              statusBanner:
-                'PSG vs Roma is not currently active in live Polymarket markets — pick a live market below.',
-            });
-            syncHud(get);
-            return;
-          }
+          // Bets are Bitcoin only. ETH trades go to Hyperliquid ("long ETH").
+          set({
+            hudScreen: 'LIVE_ODDS',
+            listCursor: 0,
+            oddsPrompt: { text: 'BITCOIN ONLY. SAY "BTC UP $5"', untilMs: Date.now() + 10_000 },
+            statusBanner: `Polymarket bets are Bitcoin only. Say "BTC up $${intent.amountUsd}", or "long ETH" to trade ETH on Hyperliquid.`,
+          });
+          syncHud(get);
+          return;
         } else if (state.hudScreen === 'LIVE_ODDS' && markets[state.listCursor]) {
-          targetMarket = markets[state.listCursor];
+          // Follow-up on the highlighted row ("$5", "$5 down"): same market, the side that was said
+          const highlighted = markets[state.listCursor];
+          const sameMarketSide = intent.directionSaid
+            ? markets.find(
+                (m) =>
+                  m.slug === highlighted.slug &&
+                  m.outcome.toLowerCase() === (wantDown ? 'down' : 'up')
+              )
+            : undefined;
+          targetMarket = sameMarketSide ?? highlighted;
         } else {
-          targetMarket = wantDown
-            ? markets.find((m) => m.shortLabel.toLowerCase().includes('down')) || markets[0]
-            : markets[0];
+          // No asset recognised (misheard): never guess one. Show the odds and ask.
+          set({
+            hudScreen: 'LIVE_ODDS',
+            listCursor: 0,
+            oddsPrompt: { text: 'WHICH MARKET? SAY "BTC UP $5"', untilMs: Date.now() + 10_000 },
+            statusBanner: `Didn't catch which market in "${trimmed}". Say e.g. "BTC up $${intent.amountUsd}", or swipe to a market and say the amount.`,
+          });
+          syncHud(get);
+          return;
         }
 
         if (targetMarket) {
@@ -1486,7 +1468,7 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
   confirmActiveAction: async () => {
     const state = get();
 
-    // 1. Execute Cross-Venue Route (Hyperliquid Testnet -> Polymarket)
+    // 1. Execute Cross-Venue Route (Hyperliquid -> Polymarket, paper)
     if (state.hudScreen === 'CONFIRM_ROUTE') {
       if (state.isRoutingInFlight) return;
       const amount = state.pendingRouteUsd;
@@ -1534,53 +1516,38 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
             ),
             statusBanner: errMsg,
           }));
-          get().addLog('HYPERLIQUID', `usdSend failed: ${errMsg}`);
+          get().addLog('HYPERLIQUID', `Paper transfer failed: ${errMsg}`);
           syncHud(get);
           return;
         }
 
         const receipt = json.receipt;
-        const sigShort = receipt?.signatureHex
-          ? `${receipt.signatureHex.slice(0, 10)}…${receipt.signatureHex.slice(-6)}`
-          : 'signed';
 
         bumpStateEpoch();
         set((s) => {
           const nextPoly = roundUsd(s.polyBalanceUsd + amount);
           return {
             isRoutingInFlight: false,
-            isHlFundedOnChain: json?.state?.isFundedOnChain ?? s.isHlFundedOnChain,
             hasLoadedHlState: json?.state ? true : s.hasLoadedHlState,
             hlBalanceUsd:
               json?.state?.usdcBalance ?? roundUsd(Math.max(0, s.hlBalanceUsd - amount)),
             hlWithdrawableUsd:
-              json?.state?.withdrawableUsd ??
-              json?.state?.usdcBalance ??
-              roundUsd(Math.max(0, s.hlWithdrawableUsd - amount)),
+              json?.state?.withdrawableUsd ?? roundUsd(Math.max(0, s.hlWithdrawableUsd - amount)),
             hlPositions: json?.state?.positions ?? s.hlPositions,
-            realizedHlPnl:
-              json?.state &&
-              !json.state.isFundedOnChain &&
-              typeof json.state.realizedPnlUsd === 'number'
-                ? roundUsd(json.state.realizedPnlUsd)
-                : s.realizedHlPnl,
+            realizedHlPnl: realizedHlPnlFrom(json?.state, s.realizedHlPnl),
             polyBalanceUsd: nextPoly,
             routeSteps: [
               {
                 step: 1,
-                label: 'Signed EIP-712 usdSend',
-                detail: `Sig ${sigShort}`,
+                label: 'Debited HL paper balance',
+                detail: `-$${amount.toFixed(2)} paper USDC`,
                 status: 'done',
               },
               {
                 step: 2,
-                label:
-                  receipt?.mode === 'ONCHAIN_TESTNET'
-                    ? 'Confirmed on Hyperliquid Testnet'
-                    : 'Verified EIP-712 Testnet Intent',
-                detail: `${receipt?.latencyMs ?? 240}ms · $0.00 fee`,
+                label: 'Paper transfer settled',
+                detail: `${receipt?.latencyMs ?? 0}ms · $0.00 fee`,
                 status: 'done',
-                txReceipt: sigShort,
                 latencyMs: receipt?.latencyMs,
               },
               {
@@ -1590,14 +1557,11 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
                 status: 'done',
               },
             ],
-            statusBanner: `Routed $${amount.toFixed(2)} from Hyperliquid Testnet to Polymarket`,
+            statusBanner: `Routed $${amount.toFixed(2)} paper USDC from Hyperliquid to Polymarket`,
           };
         });
 
-        get().addLog(
-          'HYPERLIQUID',
-          `usdSend $${amount.toFixed(2)} (${sigShort}, ${receipt?.latencyMs ?? 240}ms)`
-        );
+        get().addLog('HYPERLIQUID', `Paper transfer $${amount.toFixed(2)} (${receipt?.latencyMs ?? 0}ms)`);
         get().addLog('POLYMARKET', `Credited +$${amount.toFixed(2)} USDC`);
         persistAndSyncPaperLedger(get, set, true);
         syncHud(get);
@@ -1610,7 +1574,7 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
           ),
           statusBanner: errMsg,
         }));
-        get().addLog('HYPERLIQUID', `usdSend error: ${errMsg}`);
+        get().addLog('HYPERLIQUID', `Paper transfer error: ${errMsg}`);
         syncHud(get);
       } finally {
         clearTimeout(timer);
@@ -1618,11 +1582,11 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
       return;
     }
 
-    // 2. Execute Hyperliquid Testnet Perp Order (LONG / SHORT / CLOSE)
+    // 2. Execute Hyperliquid paper perp order (LONG / SHORT / CLOSE)
     if (state.hudScreen === 'CONFIRM_PERP' && state.pendingPerp) {
       if (state.isPerpInFlight) return;
       const perp = state.pendingPerp;
-      set({ isPerpInFlight: true, statusBanner: 'Signing Hyperliquid Testnet IOC order…' });
+      set({ isPerpInFlight: true, statusBanner: 'Filling paper order at the live price…' });
       syncHud(get);
 
       const controller = new AbortController();
@@ -1651,21 +1615,13 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
         const r = json.receipt;
         bumpStateEpoch();
         set((s) => {
-          const nextIsFunded = json?.state?.isFundedOnChain ?? s.isHlFundedOnChain;
-          const nextRealizedHlPnl =
-            !nextIsFunded && typeof json?.state?.realizedPnlUsd === 'number'
-              ? roundUsd(json.state.realizedPnlUsd)
-              : typeof r?.realizedPnlUsd === 'number' && Number.isFinite(r.realizedPnlUsd)
-                ? roundUsd(s.realizedHlPnl + r.realizedPnlUsd)
-                : s.realizedHlPnl;
           return {
             isPerpInFlight: false,
             pendingPerp: null,
-            isHlFundedOnChain: nextIsFunded,
             hasLoadedHlState: json?.state ? true : s.hasLoadedHlState,
             hlBalanceUsd: json?.state?.usdcBalance ?? s.hlBalanceUsd,
             hlWithdrawableUsd: json?.state?.withdrawableUsd ?? s.hlWithdrawableUsd,
-            realizedHlPnl: nextRealizedHlPnl,
+            realizedHlPnl: realizedHlPnlFrom(json?.state, s.realizedHlPnl),
             hlPositions: json?.state?.positions ?? s.hlPositions,
             selectedPositionVenue: 'hyperliquid',
             positionIndex: 0,
@@ -2172,11 +2128,8 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
     bumpStateEpoch();
 
     const nextHlBalance = resetHlState ? resetHlState.usdcBalance : 150.0;
-    const nextHlWithdrawable = resetHlState
-      ? (resetHlState.withdrawableUsd ?? resetHlState.usdcBalance)
-      : 150.0;
+    const nextHlWithdrawable = resetHlState ? resetHlState.withdrawableUsd : 150.0;
     const nextHlPositions: HyperliquidPosition[] = resetHlState ? resetHlState.positions : [];
-    const nextIsFunded = resetHlState ? Boolean(resetHlState.isFundedOnChain) : false;
 
     const resetTotals = resetHlState
       ? computePortfolioTotals({
@@ -2196,7 +2149,6 @@ export const useJarvidStore = create<JarvidState>((set, get) => ({
       isRoutingInFlight: false,
       isPerpInFlight: false,
       positionIndex: 0,
-      isHlFundedOnChain: nextIsFunded,
       hasLoadedHlState: Boolean(resetHlState),
       hlBalanceUsd: nextHlBalance,
       hlWithdrawableUsd: nextHlWithdrawable,

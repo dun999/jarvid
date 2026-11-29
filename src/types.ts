@@ -59,7 +59,6 @@ export interface HyperliquidPosition {
   unrealizedPnl: number;
   roePct: number;
   leverage: number;
-  isSimulatedFallback?: boolean;
 }
 
 export interface PolymarketPosition {
@@ -99,8 +98,12 @@ export type VoiceIntent =
   | {
       type: 'PLACE_BET';
       amountUsd: number;
-      marketQuery: 'btc' | 'eth' | 'psg' | 'selected';
-      direction: 'UP' | 'DOWN' | 'YES';
+      // 'selected' = no asset recognised: the highlighted Live Odds row, or ask which market
+      // 'eth' is recognised only so Jarvid can say bets are Bitcoin only
+      marketQuery: 'btc' | 'eth' | 'selected';
+      direction: 'UP' | 'DOWN';
+      // Whether up/down was actually said (Live Odds follow-ups then switch to that side)
+      directionSaid?: boolean;
     }
   | {
       type: 'PLACE_PERP';

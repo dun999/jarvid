@@ -526,19 +526,20 @@ class JarvidEvenBridgeController {
     this.activeAudioSource = null;
     this.isCapturingAudio = true;
 
-    // 1. Native Even G2 / Simulator 16kHz PCM stream (with phone-microphone fallback)
+    // 1. Even Hub 16kHz PCM stream: the companion phone's microphone first (clearer speech for
+    // transcription), the G2 glasses microphone if the phone mic can't open
     if (this.bridge && this.startupCreated) {
       try {
-        const openedGlasses = await this.bridge.audioControl(true, AudioInputSource.Glasses);
-        if (openedGlasses) {
-          this.activeAudioSource = AudioInputSource.Glasses;
-          this.callbacks?.onLog('VOICE', 'G2 16kHz microphone opened');
-          return true;
-        }
         const openedPhone = await this.bridge.audioControl(true, AudioInputSource.Phone);
         if (openedPhone) {
           this.activeAudioSource = AudioInputSource.Phone;
-          this.callbacks?.onLog('VOICE', 'G2 mic unavailable; using companion phone microphone');
+          this.callbacks?.onLog('VOICE', 'Phone 16kHz microphone opened');
+          return true;
+        }
+        const openedGlasses = await this.bridge.audioControl(true, AudioInputSource.Glasses);
+        if (openedGlasses) {
+          this.activeAudioSource = AudioInputSource.Glasses;
+          this.callbacks?.onLog('VOICE', 'Phone mic unavailable; using G2 glasses microphone');
           return true;
         }
         this.callbacks?.onLog('VOICE', 'Even Hub mic unavailable, trying Web Speech');
@@ -669,7 +670,7 @@ class JarvidEvenBridgeController {
     this.callbacks?.onTranscribing?.();
     this.callbacks?.onLog(
       'VOICE',
-      `Transcribing ${(mergedPcm.byteLength / 32000).toFixed(1)}s G2 PCM audio...`
+      `Transcribing ${(mergedPcm.byteLength / 32000).toFixed(1)}s of 16kHz PCM audio...`
     );
 
     const controller = new AbortController();

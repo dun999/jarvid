@@ -4,7 +4,6 @@ import type {
   PolymarketPosition,
   TelegramStatusSnapshot,
 } from '../types';
-import { computeHyperliquidOnChainBalances, roundUsd } from './balanceMath';
 
 const API_BASE = ((import.meta as any).env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 
@@ -12,13 +11,11 @@ export function apiUrl(path: string): string {
   return API_BASE ? `${API_BASE}${path}` : path;
 }
 
+/** The Hyperliquid paper account. `usdcBalance` is cash; equity adds the open PnL of `positions`. */
 export interface HyperliquidStateResponse {
-  traderAddress: string;
-  routerAddress: string;
-  isFundedOnChain: boolean;
   usdcBalance: number;
   withdrawableUsd: number;
-  realizedPnlUsd?: number;
+  realizedPnlUsd: number;
   positions: HyperliquidPosition[];
   ethMidPx: number;
   btcMidPx: number;
@@ -27,7 +24,6 @@ export interface HyperliquidStateResponse {
 export interface ServerPortfolioStateResponse {
   balanceUsd: number;
   realizedPnl: number;
-  realizedHlPnl: number;
   updatedAtMs: number;
   positions: PolymarketPosition[];
 }
@@ -64,101 +60,16 @@ function parseJsonArrayField(raw: unknown): string[] {
 }
 
 /**
- * Fetches Hyperliquid Testnet state from the Jarvid API server, with direct browser
- * read-only fallback to api.hyperliquid-testnet.xyz (whitelisted in app.json) so standalone
- * .ehpk bundles continue streaming real live feeds even without a local proxy.
+ * Fetches the Hyperliquid paper account from the Jarvid API server, which holds the ledger.
+ * There is no direct fallback: without the server there is no paper balance to show.
  */
-export async function fetchHyperliquidStateWithFallback(
-  traderAddress: string,
-  routerAddress: string
-): Promise<{ state: HyperliquidStateResponse; viaBackend: boolean } | null> {
+export async function fetchHyperliquidState(): Promise<HyperliquidStateResponse | null> {
   const local = await fetchJsonWithTimeout<{ ok?: boolean; state?: HyperliquidStateResponse }>(
     apiUrl('/api/hyperliquid/state'),
     undefined,
     3000
   );
-  if (local?.ok && local.state) {
-    return { state: local.state, viaBackend: true };
-  }
-
-  // Standalone .ehpk read-only direct fallback (needs a wallet to read)
-  if (!traderAddress) return null;
-  const postInfo = (payload: Record<string, unknown>) =>
-    fetchJsonWithTimeout('https://api.hyperliquid-testnet.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
-  const [perpState, spotState, allMids, userAbstraction] = await Promise.all([
-    postInfo({ type: 'clearinghouseState', user: traderAddress }),
-    postInfo({ type: 'spotClearinghouseState', user: traderAddress }),
-    postInfo({ type: 'allMids' }),
-    postInfo({ type: 'userAbstraction', user: traderAddress }),
-  ]);
-
-  // Require both clearinghouse responses so partial outages never drop half a balance or fabricate $150
-  if (!perpState || !spotState) return null;
-
-  const ethMidPx = parseFloat(allMids?.ETH || '2650.0') || 2650.0;
-  const btcMidPx = parseFloat(allMids?.BTC || '94500.0') || 94500.0;
-
-  const positions: HyperliquidPosition[] = [];
-  if (Array.isArray(perpState?.assetPositions)) {
-    for (const row of perpState.assetPositions) {
-      const p = row?.position;
-      const szi = parseFloat(p?.szi ?? '0');
-      if (!p || !Number.isFinite(szi) || Math.abs(szi) === 0) continue;
-      const coin = String(p.coin || 'ETH');
-      const markPx = parseFloat(allMids?.[coin] ?? p.entryPx ?? '0') || 0;
-      const entryPx = parseFloat(p.entryPx ?? '0') || markPx;
-      positions.push({
-        coin: `${coin}-PERP`,
-        side: szi >= 0 ? 'LONG' : 'SHORT',
-        sizeCoins: Math.abs(szi),
-        notionalUsd: Math.abs(szi) * markPx,
-        entryPx,
-        markPx,
-        unrealizedPnl: parseFloat(p.unrealizedPnl ?? '0') || 0,
-        roePct: (parseFloat(p.returnOnEquity ?? '0') || 0) * 100,
-        leverage: parseFloat(p.leverage?.value ?? '5') || 5,
-        isSimulatedFallback: false,
-      });
-    }
-  }
-
-  const perpAccountValue = parseFloat(perpState?.marginSummary?.accountValue ?? '0') || 0;
-  const withdrawable = parseFloat(perpState?.withdrawable ?? '0') || 0;
-  const usdcRow = Array.isArray(spotState?.balances)
-    ? spotState.balances.find((b: any) => b.coin === 'USDC')
-    : null;
-  const spotUsdc = parseFloat(usdcRow?.total ?? '0') || 0;
-  const spotHold = parseFloat(usdcRow?.hold ?? '0') || 0;
-  const unrealizedPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
-
-  const balances = computeHyperliquidOnChainBalances({
-    perpAccountValue,
-    withdrawable,
-    spotUsdc,
-    spotHold,
-    unrealizedPnl,
-    userAbstraction: typeof userAbstraction === 'string' ? userAbstraction : 'default',
-  });
-  const isFundedOnChain = balances.totalOnChainUsd > 0.01 || positions.length > 0;
-
-  return {
-    viaBackend: false,
-    state: {
-      traderAddress,
-      routerAddress,
-      isFundedOnChain,
-      usdcBalance: roundUsd(isFundedOnChain ? balances.totalOnChainUsd : 150),
-      withdrawableUsd: roundUsd(isFundedOnChain ? balances.withdrawableUsd : 150),
-      positions,
-      ethMidPx,
-      btcMidPx,
-    },
-  };
+  return local?.ok && local.state ? local.state : null;
 }
 
 async function fetchDirectPolymarketWindow(
@@ -251,12 +162,9 @@ export async function fetchPolymarketMarketsWithFallback(): Promise<PolymarketMa
     return local.markets;
   }
 
-  const [btc, eth] = await Promise.all([
-    fetchDirectPolymarketWindow('btc', 300),
-    fetchDirectPolymarketWindow('eth', 900),
-  ]);
-  const combined = [...btc, ...eth];
-  return combined.length > 0 ? combined : null;
+  // Bets are Bitcoin only: the current BTC 5-minute Up/Down market
+  const btc = await fetchDirectPolymarketWindow('btc', 300);
+  return btc.length > 0 ? btc : null;
 }
 
 export async function fetchTelegramStatusSafe(): Promise<TelegramStatusSnapshot | null> {
@@ -316,7 +224,6 @@ export async function resolvePolymarketOutcomeSafe(
 export async function syncPortfolioSnapshotSafe(payload: {
   balanceUsd: number;
   realizedPnl: number;
-  realizedHlPnl: number;
   updatedAtMs: number;
   positions: PolymarketPosition[];
 }): Promise<void> {

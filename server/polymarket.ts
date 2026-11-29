@@ -141,63 +141,16 @@ async function resolveIntervalCryptoMarket(
   return [];
 }
 
-async function fetchTopFeaturedMarket(): Promise<PolymarketMarket | null> {
-  try {
-    const res = await fetchWithTimeout(
-      'https://gamma-api.polymarket.com/events?active=true&closed=false&limit=8&order=volume24hr&ascending=false'
-    );
-    if (!res.ok) return null;
-    const events = (await res.json()) as any[];
-    if (!Array.isArray(events)) return null;
-
-    for (const ev of events) {
-      const mkt = Array.isArray(ev.markets) ? ev.markets[0] : null;
-      if (!mkt || ev.closed === true || mkt.closed === true) continue;
-      const prices = parseJsonArrayField(mkt.outcomePrices);
-      const outcomes = parseJsonArrayField(mkt.outcomes);
-      const tokenIds = parseJsonArrayField(mkt.clobTokenIds);
-      let yesCents = Math.round(parseFloat(prices[0] ?? '0.5') * 100);
-      if (!Number.isFinite(yesCents) || yesCents < 18 || yesCents > 82) continue;
-
-      const liveMid = await fetchClobMidpointCents(tokenIds[0]);
-      if (liveMid !== null) yesCents = liveMid;
-
-      const rawTitle = String(mkt.groupItemTitle || ev.title || mkt.question || 'Featured Market');
-      const shortLabel = rawTitle.length > 22 ? `${rawTitle.slice(0, 20).trim()}…` : rawTitle;
-
-      return {
-        id: String(mkt.id ?? ev.id),
-        slug: String(ev.slug ?? 'featured'),
-        title: rawTitle,
-        shortLabel,
-        category: 'MACRO',
-        outcome: outcomes[0] || 'Yes',
-        priceCents: yesCents,
-        tokenId: tokenIds[0],
-        volumeUsd: parseFloat(ev.volume24hr ?? ev.volume ?? '0') || undefined,
-        isLiveFeed: true,
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 export async function getLivePolymarketMarkets(): Promise<PolymarketMarket[]> {
   if (cache && Date.now() - cache.fetchedAtMs < CACHE_TTL_MS) {
     return cache.markets;
   }
 
-  const [btcMarkets, ethMarkets, featured] = await Promise.all([
-    resolveIntervalCryptoMarket('btc', 300),
-    resolveIntervalCryptoMarket('eth', 900),
-    fetchTopFeaturedMarket(),
-  ]);
+  // Bets are Bitcoin only: the current BTC 5-minute Up/Down market
+  const btcMarkets = await resolveIntervalCryptoMarket('btc', 300);
 
   const nowSec = Math.floor(Date.now() / 1000);
   const next5mClose = (Math.floor(nowSec / 300) + 1) * 300;
-  const next15mClose = (Math.floor(nowSec / 900) + 1) * 900;
 
   // Deterministic live drift fallback if a 5m slug is mid-rollover
   const wave = Math.round(Math.sin(nowSec / 9) * 3);
@@ -233,52 +186,6 @@ export async function getLivePolymarketMarkets(): Promise<PolymarketMarket[]> {
         isLiveFeed: false,
       }
     );
-  }
-
-  if (ethMarkets.length > 0) {
-    finalMarkets.push(...ethMarkets);
-  } else {
-    const fallbackEthUp = 51 - Math.round(Math.cos(nowSec / 11) * 2);
-    const ethFallbackSlug = `eth-updown-15m-${next15mClose - 900}`;
-    finalMarkets.push(
-      {
-        id: `${ethFallbackSlug}-up`,
-        slug: ethFallbackSlug,
-        title: 'Ethereum Up or Down — 15 Minute Window',
-        shortLabel: 'ETH 15m Up',
-        category: 'CRYPTO_15M',
-        outcome: 'Up',
-        priceCents: fallbackEthUp,
-        closesAtSec: next15mClose,
-        isLiveFeed: false,
-      },
-      {
-        id: `${ethFallbackSlug}-down`,
-        slug: ethFallbackSlug,
-        title: 'Ethereum Up or Down — 15 Minute Window',
-        shortLabel: 'ETH 15m Down',
-        category: 'CRYPTO_15M',
-        outcome: 'Down',
-        priceCents: 100 - fallbackEthUp,
-        closesAtSec: next15mClose,
-        isLiveFeed: false,
-      }
-    );
-  }
-
-  if (featured) {
-    finalMarkets.push(featured);
-  } else {
-    finalMarkets.push({
-      id: 'psg-vs-roma-yes',
-      slug: 'psg-vs-roma',
-      title: 'PSG vs Roma — Match Winner (PSG)',
-      shortLabel: 'PSG vs Roma',
-      category: 'SPORTS',
-      outcome: 'PSG',
-      priceCents: 62,
-      isLiveFeed: false,
-    });
   }
 
   cache = {

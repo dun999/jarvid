@@ -1,4 +1,15 @@
-import { pcm16LeToFloat32 } from '../src/lib/pcmWav';
+import { pcm16LeToFloat32, prepareSpeechForAsr } from '../src/lib/pcmWav';
+import { fixMisheardTerms } from '../src/lib/speechFixes';
+
+// Whisper Base EN: clearly more accurate than Tiny on real voices and accents, ~1 s slower on one
+// CPU core. The encoder stays full precision; an 8-bit encoder costs accuracy on short commands.
+const LOCAL_WHISPER_MODEL = 'onnx-community/whisper-base.en';
+const LOCAL_WHISPER_DTYPE = { encoder_model: 'fp32', decoder_model_merged: 'q8' } as const;
+
+/** Vocabulary Jarvid listens for, written the way the command parser expects it. */
+const WHISPER_GLOSSARY_PROMPT =
+  'Jarvid trading commands: long ETH, short BTC, close my ETH position, Hyperliquid perps, ' +
+  'Polymarket, bet $10 on BTC 5 minute Up, BTC 5 minute Down, move $20 to Polymarket, live odds.';
 
 let whisperTranscriberPromise: Promise<any> | null = null;
 
@@ -7,20 +18,23 @@ async function getLocalWhisper() {
     whisperTranscriberPromise = (async () => {
       const { pipeline, env } = await import('@huggingface/transformers');
       env.allowLocalModels = true;
-      // Use WASM ONNX backend so Bun runs cleanly without native postinstall scripts
-      if (env.backends?.onnx?.wasm) {
-        env.backends.onnx.wasm.numThreads = 4;
+      console.log(`[STT] Loading local Whisper model (${LOCAL_WHISPER_MODEL})...`);
+      // Under Bun/Node, transformers.js runs ONNX through the native onnxruntime-node and only
+      // accepts 'cpu' or 'cuda' ('wasm' throws "Unsupported device"). WASM is a last resort for
+      // environments where the native runtime is missing.
+      const load = (device: 'cpu' | 'wasm') =>
+        pipeline('automatic-speech-recognition', LOCAL_WHISPER_MODEL, {
+          dtype: LOCAL_WHISPER_DTYPE,
+          device,
+        });
+      let transcriber;
+      try {
+        transcriber = await load('cpu');
+      } catch (err: any) {
+        console.warn('[STT] Native CPU backend unavailable, falling back to WASM:', err?.message);
+        transcriber = await load('wasm');
       }
-      console.log('[STT] Loading local Whisper Tiny EN model (onnx-community/whisper-tiny.en)...');
-      const transcriber = await pipeline(
-        'automatic-speech-recognition',
-        'onnx-community/whisper-tiny.en',
-        {
-          dtype: 'q8',
-          device: 'wasm',
-        }
-      );
-      console.log('[STT] Local Whisper Tiny EN ready.');
+      console.log('[STT] Local Whisper ready.');
       return transcriber;
     })().catch((err) => {
       whisperTranscriberPromise = null;
@@ -98,6 +112,8 @@ export async function transcribeAudioBuffer(
       );
       form.append('model', model);
       form.append('language', 'en');
+      // Cloud Whisper takes a prompt: the glossary steers it to Jarvid's spellings
+      form.append('prompt', WHISPER_GLOSSARY_PROMPT);
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -109,7 +125,7 @@ export async function transcribeAudioBuffer(
       if (res.ok) {
         const json = (await res.json()) as { text?: string };
         return {
-          text: (json.text || '').trim(),
+          text: fixMisheardTerms(json.text || ''),
           provider: groqKey ? 'groq-whisper' : 'openai-whisper',
           latencyMs: Math.round(performance.now() - startedAt),
         };
@@ -122,9 +138,10 @@ export async function transcribeAudioBuffer(
     }
   }
 
-  // 2. Default: Zero-config local Whisper Tiny EN on 16kHz PCM
+  // 2. Default: zero-config local Whisper on 16kHz PCM, with push-to-talk silence trimmed and
+  // quiet audio lifted first
   const pcmPayload = extractWavPcmPayload(rawBytes);
-  const float32Audio = pcm16LeToFloat32(pcmPayload);
+  const float32Audio = prepareSpeechForAsr(pcm16LeToFloat32(pcmPayload));
 
   if (float32Audio.length < 1600) {
     return { text: '', provider: 'local-whisper-short', latencyMs: 0 };
@@ -137,10 +154,10 @@ export async function transcribeAudioBuffer(
     return_timestamps: false,
   });
 
-  const text = (typeof output?.text === 'string' ? output.text : '').trim();
+  const text = fixMisheardTerms(typeof output?.text === 'string' ? output.text : '');
   return {
     text,
-    provider: 'local-whisper-tiny.en',
+    provider: 'local-whisper-base.en',
     latencyMs: Math.round(performance.now() - startedAt),
   };
 }

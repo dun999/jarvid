@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, Layers } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { formatSignedPct, formatSignedUsd, shortAddress } from '../lib/balanceMath';
+import { formatSignedPct, formatSignedUsd } from '../lib/balanceMath';
 import { computePortfolioTotals, useJarvidStore } from '../store/jarvidStore';
 
 /**
@@ -46,8 +46,6 @@ export const PS5VenueCarousel: React.FC = () => {
     useShallow((s) => ({
       hudScreen: s.hudScreen,
       selectedPositionVenue: s.selectedPositionVenue,
-      hlTraderAddress: s.hlTraderAddress,
-      isHlFundedOnChain: s.isHlFundedOnChain,
       hlBalanceUsd: s.hlBalanceUsd,
       realizedHlPnl: s.realizedHlPnl,
       hlPositions: s.hlPositions,
@@ -173,13 +171,13 @@ export const PS5VenueCarousel: React.FC = () => {
     {
       id: 'hyperliquid',
       name: 'Hyperliquid',
-      tag: state.isHlFundedOnChain ? 'TESTNET' : 'PAPER SIM',
+      tag: 'PAPER',
       metric: `$${totals.hlEquity.toFixed(2)}`,
       subLeft:
         state.hlPositions.length > 1
           ? `${state.hlPositions.length} open perps`
           : hlPos
-            ? `${hlPos.coin} ${hlPos.side}${hlPos.isSimulatedFallback ? ' · SIM' : ''}`
+            ? `${hlPos.coin} ${hlPos.side}`
             : 'No open perp',
       subRight:
         state.hlPositions.length > 0 || state.realizedHlPnl !== 0
@@ -196,8 +194,8 @@ export const PS5VenueCarousel: React.FC = () => {
         />
       ),
       ambientDetail: hlPos
-        ? `${hlPos.coin} ${hlPos.side} ${hlPos.leverage}x${hlPos.isSimulatedFallback ? ' [SIM]' : ''} · Entry $${hlPos.entryPx.toFixed(2)} · Mark $${hlPos.markPx.toFixed(2)} · ${formatSigned(totals.hlPnl)}`
-        : `Hyperliquid Testnet · ${shortAddress(state.hlTraderAddress)} · Zero-fee usdSend & perps ready`,
+        ? `${hlPos.coin} ${hlPos.side} ${hlPos.leverage}x · Entry $${hlPos.entryPx.toFixed(2)} · Mark $${hlPos.markPx.toFixed(2)} · ${formatSigned(totals.hlPnl)}`
+        : `Hyperliquid paper account · live prices · perps ready`,
     },
     {
       id: 'polymarket',

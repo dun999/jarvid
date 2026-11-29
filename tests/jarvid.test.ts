@@ -1,11 +1,14 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { validateEvenHubPageContainer } from '@evenrealities/even_hub_sdk';
 import { parseVoiceIntent } from '../src/lib/intentParser';
-import { computePcmRms, encodePcm16LeToWav, pcm16LeToFloat32 } from '../src/lib/pcmWav';
+import { fixMisheardTerms } from '../src/lib/speechFixes';
+import { computePcmRms, encodePcm16LeToWav, pcm16LeToFloat32, prepareSpeechForAsr } from '../src/lib/pcmWav';
 import { getEventSourceLabel, normalizeEvenHubGesture } from '../src/lib/gestureNormalizer';
 import { buildSdkPageContainerConfig, toG2Ascii } from '../src/lib/evenBridge';
 import {
-  computeHyperliquidOnChainBalances,
   computePaperHyperliquidMetrics,
   formatSignedNumber,
   formatSignedPct,
@@ -17,6 +20,7 @@ import {
   computePortfolioTotals,
   describeTradeCall,
   getUnreadTelegramAlert,
+  reconcilePaperLedgerWithServer,
   useJarvidStore,
 } from '../src/store/jarvidStore';
 import { extractWavPcmPayload } from '../server/stt';
@@ -55,6 +59,7 @@ describe('Jarvid Voice NLU Intent Parser', () => {
       amountUsd: 50,
       marketQuery: 'btc',
       direction: 'DOWN',
+      directionSaid: true,
     });
   });
 
@@ -73,6 +78,7 @@ describe('Jarvid Voice NLU Intent Parser', () => {
       amountUsd: 10,
       marketQuery: 'btc',
       direction: 'UP',
+      directionSaid: true,
     });
   });
 
@@ -87,16 +93,18 @@ describe('Jarvid Voice NLU Intent Parser', () => {
       amountUsd: 10,
       marketQuery: 'btc',
       direction: 'UP',
+      directionSaid: true,
     });
   });
 
-  test('parses PSG vs Roma bet', () => {
-    const intent = parseVoiceIntent('place $10 bet on polymarket on PSG vs Rome');
+  test('recognises an ETH bet so Jarvid can answer that bets are Bitcoin only', () => {
+    const intent = parseVoiceIntent('place $10 bet on polymarket on ETH');
     expect(intent).toEqual({
       type: 'PLACE_BET',
       amountUsd: 10,
-      marketQuery: 'psg',
-      direction: 'YES',
+      marketQuery: 'eth',
+      direction: 'UP',
+      directionSaid: false,
     });
   });
 
@@ -192,39 +200,32 @@ describe('16kHz PCM to RIFF WAV encoder & chunk parser', () => {
     withList.set(standard.subarray(36), 36 + listChunk.length);
     expect(extractWavPcmPayload(withList)).toEqual(pcm);
   });
+
+  test('trims push-to-talk silence and lifts quiet speech before Whisper', () => {
+    const rate = 16000;
+    // 1 s of faint hiss, 0.5 s of quiet "speech" (a 300 Hz tone at 0.05), 1 s of hiss
+    const clip = new Float32Array(rate * 2.5);
+    for (let i = 0; i < clip.length; i++) clip[i] = (((i * 7919) % 13) / 13 - 0.5) * 0.002;
+    for (let i = rate; i < rate * 1.5; i++) clip[i] = 0.05 * Math.sin((2 * Math.PI * 300 * i) / rate);
+
+    const out = prepareSpeechForAsr(clip, rate);
+    // Speech plus 250 ms on each side survives; the rest of the silence is gone
+    expect(out.length).toBeGreaterThan(rate * 0.95);
+    expect(out.length).toBeLessThan(rate * 1.1);
+    const peak = out.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    expect(peak).toBeGreaterThan(0.39); // 0.05 lifted, gain capped at 8x
+    expect(peak).toBeLessThan(0.71);
+
+    // A loud clip keeps its level, and pure digital silence is passed through untouched
+    const loud = new Float32Array(rate).map((_, i) => 0.8 * Math.sin((2 * Math.PI * 200 * i) / rate));
+    expect(prepareSpeechForAsr(loud, rate).reduce((m, v) => Math.max(m, Math.abs(v)), 0)).toBeCloseTo(0.8, 2);
+    const silent = new Float32Array(rate);
+    expect(prepareSpeechForAsr(silent, rate)).toBe(silent);
+  });
 });
 
 describe('Portfolio Math & Store Mechanics', () => {
-  test('does not double-count real on-chain Hyperliquid unrealized PnL', () => {
-    const totals = computePortfolioTotals({
-      hlBalanceUsd: 105, // Hyperliquid accountValue already includes +$5 unrealizedPnl
-      hlPositions: [
-        {
-          coin: 'ETH-PERP',
-          side: 'LONG',
-          sizeCoins: 0.05,
-          notionalUsd: 135,
-          entryPx: 2600,
-          markPx: 2700,
-          unrealizedPnl: 5,
-          roePct: 18.5,
-          leverage: 5,
-          isSimulatedFallback: false,
-        },
-      ],
-      polyBalanceUsd: 2,
-      polyPositions: [],
-      initialUnifiedBaselineUsd: null,
-    });
-
-    expect(totals.hlEquity).toBe(105);
-    expect(totals.unifiedUsd).toBe(107);
-    expect(totals.totalLivePnl).toBe(5);
-    // Cost basis is 107 - 5 = 102 -> 5 / 102 = 4.90%
-    expect(totals.roiPct).toBe(4.9);
-  });
-
-  test('computes accurate negative PnL and ROI for simulated fallback without inflating baseline', () => {
+  test('paper equity is cash plus open PnL, and a loss does not inflate the ROI baseline', () => {
     const totals = computePortfolioTotals({
       hlBalanceUsd: 150,
       hlPositions: [
@@ -238,7 +239,6 @@ describe('Portfolio Math & Store Mechanics', () => {
           unrealizedPnl: -4.2,
           roePct: -4.01,
           leverage: 5,
-          isSimulatedFallback: true,
         },
       ],
       polyBalanceUsd: 2,
@@ -252,7 +252,7 @@ describe('Portfolio Math & Store Mechanics', () => {
     expect(totals.roiPct).toBe(-2.76);
   });
 
-  test('respects ETH DOWN direction, honest entry mark (no fake +2c), and surfaces insufficient balance on HUD', async () => {
+  test('respects BTC DOWN direction, honest entry mark (no fake +2c), and surfaces insufficient balance on HUD', async () => {
     useJarvidStore.setState({
       hudScreen: 'HOME',
       polyBalanceUsd: 2,
@@ -271,21 +271,11 @@ describe('Portfolio Math & Store Mechanics', () => {
           isLiveFeed: true,
         },
         {
-          id: 'eth-up',
-          slug: 'eth-15m',
-          title: 'ETH 15m',
-          shortLabel: 'ETH 15m Up',
-          category: 'CRYPTO_15M',
-          outcome: 'Up',
-          priceCents: 60,
-          isLiveFeed: true,
-        },
-        {
-          id: 'eth-down',
-          slug: 'eth-15m',
-          title: 'ETH 15m',
-          shortLabel: 'ETH 15m Down',
-          category: 'CRYPTO_15M',
+          id: 'btc-down',
+          slug: 'btc-5m',
+          title: 'BTC 5m',
+          shortLabel: 'BTC 5m Down',
+          category: 'CRYPTO_5M',
           outcome: 'Down',
           priceCents: 40,
           isLiveFeed: true,
@@ -293,8 +283,8 @@ describe('Portfolio Math & Store Mechanics', () => {
       ],
     });
 
-    await useJarvidStore.getState().runVoiceCommand('place $10 on eth going down');
-    expect(useJarvidStore.getState().pendingBet?.market.id).toBe('eth-down');
+    await useJarvidStore.getState().runVoiceCommand('place $10 on bitcoin going down');
+    expect(useJarvidStore.getState().pendingBet?.market.id).toBe('btc-down');
 
     // Confirming with only $2 Polymarket balance must reject & show error on HUD
     await useJarvidStore.getState().confirmActiveAction();
@@ -310,7 +300,7 @@ describe('Portfolio Math & Store Mechanics', () => {
     useJarvidStore.setState({ polyBalanceUsd: 20 });
     await useJarvidStore.getState().confirmActiveAction();
     const pos = useJarvidStore.getState().polyPositions[0];
-    expect(pos.marketId).toBe('eth-down');
+    expect(pos.marketId).toBe('btc-down');
     expect(pos.entryCents).toBe(40);
     expect(pos.currentCents).toBe(40);
     expect(pos.unrealizedPnl).toBe(0);
@@ -411,8 +401,8 @@ describe('Portfolio Math & Store Mechanics', () => {
         },
         {
           id: 'p2',
-          marketId: 'eth-up',
-          label: 'ETH 15m Up',
+          marketId: 'btc-down',
+          label: 'BTC 5m Down',
           outcome: 'Up',
           stakeUsd: 5,
           shares: 10,
@@ -493,7 +483,6 @@ describe('Portfolio Math & Store Mechanics', () => {
           unrealizedPnl: 10,
           roePct: 9.6,
           leverage: 5,
-          isSimulatedFallback: true,
         },
       ],
       markets: [
@@ -506,17 +495,6 @@ describe('Portfolio Math & Store Mechanics', () => {
           outcome: 'Up',
           priceCents: 54,
           closesAtSec: Math.floor(Date.now() / 1000) + 180,
-          isLiveFeed: true,
-        },
-        {
-          id: 'eth-up',
-          slug: 'eth-15m',
-          title: 'ETH 15m',
-          shortLabel: 'ETH 15m Up',
-          category: 'CRYPTO_15M',
-          outcome: 'Up',
-          priceCents: 60,
-          closesAtSec: Math.floor(Date.now() / 1000) + 720,
           isLiveFeed: true,
         },
       ],
@@ -573,6 +551,7 @@ describe('Portfolio Math & Store Mechanics', () => {
       amountUsd: 20,
       marketQuery: 'selected',
       direction: 'UP',
+      directionSaid: false,
     });
 
     // Context-aware: "Make it $25" updates staged CONFIRM_BET amount in place
@@ -796,46 +775,6 @@ describe('Portfolio Math & Store Mechanics', () => {
     expect(useJarvidStore.getState().pendingRouteUsd).toBe(10);
   });
 
-  test('prevents Hyperliquid unifiedAccount USDC double-counting while summing segregated standard accounts', () => {
-    const standard = computeHyperliquidOnChainBalances({
-      perpAccountValue: 88.98,
-      withdrawable: 87.23,
-      spotUsdc: 25.0,
-      spotHold: 5.0,
-      unrealizedPnl: 0.32,
-      userAbstraction: 'default',
-    });
-    expect(standard.isUnifiedAccount).toBe(false);
-    expect(standard.totalOnChainUsd).toBeCloseTo(113.98, 2);
-    expect(standard.withdrawableUsd).toBeCloseTo(107.23, 2);
-
-    // Unified account reporting shared $100 collateral in both spotUsdc and perpAccountValue
-    const unifiedBoth = computeHyperliquidOnChainBalances({
-      perpAccountValue: 105.0,
-      withdrawable: 80.0,
-      spotUsdc: 100.0,
-      spotHold: 0,
-      unrealizedPnl: 5.0,
-      userAbstraction: 'unifiedAccount',
-    });
-    expect(unifiedBoth.isUnifiedAccount).toBe(true);
-    expect(unifiedBoth.totalOnChainUsd).toBeCloseTo(105.0, 2);
-    expect(unifiedBoth.withdrawableUsd).toBeCloseTo(80.0, 2);
-
-    // Unified account where perpAccountValue reports 0 and collateral lives in spotUsdc
-    const unifiedSpotOnly = computeHyperliquidOnChainBalances({
-      perpAccountValue: 0,
-      withdrawable: 0,
-      spotUsdc: 100.0,
-      spotHold: 10.0,
-      unrealizedPnl: -12.0,
-      userAbstraction: 'portfolioMargin',
-    });
-    expect(unifiedSpotOnly.isUnifiedAccount).toBe(true);
-    expect(unifiedSpotOnly.totalOnChainUsd).toBeCloseTo(88.0, 2);
-    expect(unifiedSpotOnly.withdrawableUsd).toBeCloseTo(88.0, 2);
-  });
-
   test('locks initial margin and unrealized losses in Hyperliquid paper fallback metrics', () => {
     const healthy = computePaperHyperliquidMetrics({
       cashBalanceUsd: 150,
@@ -991,7 +930,6 @@ describe('Portfolio Math & Store Mechanics', () => {
           unrealizedPnl: -0.001,
           roePct: -0.001,
           leverage: 5,
-          isSimulatedFallback: false,
         },
       ],
       realizedHlPnl: 0,
@@ -1009,7 +947,7 @@ describe('Portfolio Math & Store Mechanics', () => {
   test('keeps ROUTING HUD Polymarket balance consistent with polyEquity and aggregates multi-position picker PnL', () => {
     useJarvidStore.setState({
       hudScreen: 'ROUTING',
-      hlBalanceUsd: 88,
+      hlBalanceUsd: 85,
       realizedHlPnl: 0,
       hlPositions: [
         {
@@ -1022,7 +960,6 @@ describe('Portfolio Math & Store Mechanics', () => {
           unrealizedPnl: 5,
           roePct: 25,
           leverage: 5,
-          isSimulatedFallback: false,
         },
         {
           coin: 'BTC-PERP',
@@ -1034,7 +971,6 @@ describe('Portfolio Math & Store Mechanics', () => {
           unrealizedPnl: -2,
           roePct: -11,
           leverage: 5,
-          isSimulatedFallback: false,
         },
       ],
       polyBalanceUsd: 2,
@@ -1065,7 +1001,7 @@ describe('Portfolio Math & Store Mechanics', () => {
     const routingHud = buildHudPayload(useJarvidStore.getState());
     expect(routingHud.mode).toBe('TEXT');
     if (routingHud.mode === 'TEXT') {
-      // HL $88.00 + PM equity $12.00 ($2 cash + $10 open bet), NOT cash-only $2.00
+      // HL equity $88.00 ($85 cash + $3 open PnL) + PM equity $12.00 ($2 cash + $10 open bet)
       expect(routingHud.lines[2]).toBe('HL $88.00 | PM $12.00');
     }
 
@@ -1120,7 +1056,6 @@ describe('Portfolio Math & Store Mechanics', () => {
         hlWithdrawableUsd: 88,
         polyBalanceUsd: 2,
         hasLoadedHlState: true,
-        isHlFundedOnChain: true,
         initialUnifiedBaselineUsd: 90,
         routeSteps: [
           { step: 1, label: 'Sign', detail: '', status: 'pending' },
@@ -1137,11 +1072,9 @@ describe('Portfolio Math & Store Mechanics', () => {
             JSON.stringify({
               ok: true,
               state: {
-                traderAddress: '0x1',
-                routerAddress: '0x2',
-                isFundedOnChain: true,
                 usdcBalance: 88,
                 withdrawableUsd: 88,
+                realizedPnlUsd: 0,
                 positions: [],
                 ethMidPx: 2500,
                 btcMidPx: 90000,
@@ -1154,13 +1087,11 @@ describe('Portfolio Math & Store Mechanics', () => {
           return new Response(
             JSON.stringify({
               ok: true,
-              receipt: { ok: true, mode: 'ONCHAIN_TESTNET', signatureHex: '0x1234567890abcdef', latencyMs: 120 },
+              receipt: { ok: true, mode: 'PAPER', latencyMs: 120 },
               state: {
-                traderAddress: '0x1',
-                routerAddress: '0x2',
-                isFundedOnChain: true,
                 usdcBalance: 78,
                 withdrawableUsd: 78,
+                realizedPnlUsd: 0,
                 positions: [],
                 ethMidPx: 2500,
                 btcMidPx: 90000,
@@ -1316,13 +1247,14 @@ describe('Honest odds labelling', () => {
           isLiveFeed: true,
         },
         {
-          id: 'psg-vs-roma-yes',
-          slug: 'psg-vs-roma',
-          title: 'PSG vs Roma',
-          shortLabel: 'PSG vs Roma',
-          category: 'SPORTS',
-          outcome: 'PSG',
-          priceCents: 62,
+          id: 'btc-sim-down',
+          slug: 'btc-updown-5m-2',
+          title: 'BTC 5m',
+          shortLabel: 'BTC 5m Down',
+          category: 'CRYPTO_5M',
+          outcome: 'Down',
+          priceCents: 47,
+          closesAtSec: Math.floor(Date.now() / 1000) + 120,
           isLiveFeed: false,
         },
       ],
@@ -1331,7 +1263,7 @@ describe('Honest odds labelling', () => {
     expect(hud.mode).toBe('LIST');
     if (hud.mode === 'LIST') {
       expect(hud.items[0]).toBe('BTC 5m Up  55c');
-      expect(hud.items[1]).toBe('PSG vs Roma  62c SIM');
+      expect(hud.items[1]).toBe('BTC 5m Down  47c SIM');
     }
   });
 });
@@ -1420,5 +1352,268 @@ describe('Push-to-talk keeps the screen context', () => {
     await st.getState().runVoiceCommand('yes', 'local-whisper');
     expect(st.getState().hudScreen).toBe('POSITION_DETAIL');
     expect(st.getState().polyPositions[0]).toMatchObject({ marketId: 'btc-down', stakeUsd: 20 });
+  });
+});
+
+describe('Every screen shows the same Polymarket balance', () => {
+  const st = useJarvidStore;
+  const get = () => st.getState();
+  const set = (partial: any) => st.setState(partial);
+  const bet = {
+    id: 'bet-1',
+    marketId: 'btc-up',
+    label: 'BTC 5m Up',
+    outcome: 'Up',
+    stakeUsd: 10,
+    shares: 20,
+    entryCents: 50,
+    currentCents: 50,
+    currentValueUsd: 10,
+    unrealizedPnl: 0,
+    roiPct: 0,
+    openedAtMs: 1,
+  };
+  const local = (polyBalanceUsd: number, ledgerUpdatedAtMs: number, polyPositions: any[] = []) =>
+    st.setState({
+      polyBalanceUsd,
+      realizedPolyPnl: 0,
+      polyPositions,
+      ledgerUpdatedAtMs,
+      initialUnifiedBaselineUsd: 90,
+    });
+  const server = (balanceUsd: number, updatedAtMs: number, positions: any[] = []) => ({
+    balanceUsd,
+    realizedPnl: 0,
+    updatedAtMs,
+    positions,
+  });
+
+  test('an open tab adopts a newer change made in another browser', () => {
+    local(2, 1_000);
+    expect(reconcilePaperLedgerWithServer(get, set, server(22, 2_000, [bet]))).toBe('adopted');
+    expect(get().polyBalanceUsd).toBe(22);
+    expect(get().polyPositions.map((p) => p.id)).toEqual(['bet-1']);
+    expect(get().ledgerUpdatedAtMs).toBe(2_000);
+    expect(get().initialUnifiedBaselineUsd).toBeNull(); // ROI % re-derived from the shared ledger
+  });
+
+  test('a newer local change is kept and pushed, not overwritten', () => {
+    local(12, 3_000, [bet]);
+    expect(reconcilePaperLedgerWithServer(get, set, server(22, 2_000))).toBe('pushed');
+    expect(get().polyBalanceUsd).toBe(12);
+  });
+
+  test('two unstamped copies that disagree converge on the server copy', () => {
+    local(22, 0);
+    expect(reconcilePaperLedgerWithServer(get, set, server(2, 0))).toBe('adopted');
+    expect(get().polyBalanceUsd).toBe(2);
+  });
+
+  test('identical copies are left alone (no churn every refresh)', () => {
+    local(22, 2_000, [bet]);
+    expect(reconcilePaperLedgerWithServer(get, set, server(22, 2_000, [bet]))).toBe('same');
+    expect(get().initialUnifiedBaselineUsd).toBe(90);
+    expect(reconcilePaperLedgerWithServer(get, set, null)).toBe('same');
+  });
+});
+
+describe('A bet is only ever staged on the asset that was said', () => {
+  const st = useJarvidStore;
+  const closes = Math.floor(Date.now() / 1000) + 600;
+  const mkt = (id: string, slug: string, label: string, outcome: string, category: string) => ({
+    id, slug, title: label, shortLabel: label, outcome, category, priceCents: 50, closesAtSec: closes, isLiveFeed: true,
+  });
+  const markets: any[] = [
+    mkt('btc-up', 'btc-5m', 'BTC 5m Up', 'Up', 'CRYPTO_5M'),
+    mkt('btc-down', 'btc-5m', 'BTC 5m Down', 'Down', 'CRYPTO_5M'),
+  ];
+  const reset = (screen: string, listCursor = 0) =>
+    st.setState({ hudScreen: screen as any, listCursor, markets, pendingBet: null, polyBalanceUsd: 100, oddsPrompt: null, isListening: false });
+
+  test('speech-to-text spellings of ETH still mean ETH', () => {
+    for (const heard of ['$5 eth up', '$5 E.T.H. up', '$5.00 ETHUP.', '$5 ether up', 'Five dollars, ETH up.']) {
+      expect(parseVoiceIntent(heard, { hudScreen: 'HOME' })).toMatchObject({
+        type: 'PLACE_BET', marketQuery: 'eth', direction: 'UP', amountUsd: 5,
+      });
+    }
+  });
+
+  test('"$5 eth up" says bets are Bitcoin only and never stages BTC instead', async () => {
+    reset('HOME');
+    await st.getState().runVoiceCommand('$5 eth up', 'test');
+    expect(st.getState().pendingBet).toBeNull();
+    expect(st.getState().hudScreen).toBe('LIVE_ODDS');
+    const hud = buildHudPayload(st.getState());
+    expect(hud.mode === 'LIST' && hud.headerText).toBe('BITCOIN ONLY. SAY "BTC UP $5"');
+    expect(describeTradeCall('bet $5 on eth up')).toBeNull(); // not a Telegram ticket either
+  });
+
+  test('"$5 btc up" stages BTC Up', async () => {
+    reset('HOME');
+    await st.getState().runVoiceCommand('$5 btc up', 'test');
+    expect(st.getState().hudScreen).toBe('CONFIRM_BET');
+    expect(st.getState().pendingBet?.market.id).toBe('btc-up');
+    expect(st.getState().pendingBet?.amountUsd).toBe(5);
+  });
+
+  test('a misheard asset asks which market instead of defaulting to BTC', async () => {
+    reset('HOME');
+    await st.getState().runVoiceCommand('bet $5 F up', 'test');
+    expect(st.getState().pendingBet).toBeNull();
+    expect(st.getState().hudScreen).toBe('LIVE_ODDS');
+    const hud = buildHudPayload(st.getState());
+    expect(hud.mode === 'LIST' && hud.headerText).toBe('WHICH MARKET? SAY "BTC UP $5"');
+    expect(describeTradeCall('bet $10 up')).toBeNull(); // not shown as a Telegram ticket either
+  });
+
+  test('on Live Odds, the side that was said wins over the highlighted row', async () => {
+    reset('LIVE_ODDS', 0); // BTC 5m Up highlighted
+    await st.getState().runVoiceCommand('$5 down', 'test');
+    expect(st.getState().pendingBet?.market.id).toBe('btc-down');
+
+    reset('LIVE_ODDS', 1); // BTC 5m Down highlighted, bare amount keeps it
+    await st.getState().runVoiceCommand('five dollars', 'test');
+    expect(st.getState().pendingBet?.market.id).toBe('btc-down');
+  });
+});
+
+describe('Hyperliquid paper account (server ledger)', () => {
+  // The ledger file lives under the server's working directory, so load the module from a temp
+  // directory: these tests never touch the real .cache.
+  const origCwd = process.cwd();
+  const origFetch = globalThis.fetch;
+  const tmp = mkdtempSync(join(tmpdir(), 'jarvid-paper-'));
+  let hl: typeof import('../server/hyperliquid');
+  let mids: { ETH: string; BTC: string } | null = null;
+
+  beforeAll(async () => {
+    globalThis.fetch = (async () =>
+      mids
+        ? new Response(JSON.stringify(mids), { status: 200 })
+        : new Response('down', { status: 503 })) as unknown as typeof fetch;
+    process.chdir(tmp);
+    hl = await import('../server/hyperliquid');
+    process.chdir(origCwd);
+  });
+
+  afterAll(() => {
+    globalThis.fetch = origFetch;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const ledgerOnDisk = () =>
+    JSON.parse(readFileSync(join(tmp, '.cache', 'jarvid-hl-paper.json'), 'utf8'));
+
+  test('refuses to fill an order when no live price has been fetched', async () => {
+    const receipt = await hl.executeHyperliquidPerpOrder({ coin: 'ETH', side: 'LONG', notionalUsd: 20 });
+    expect(receipt.ok).toBe(false);
+    expect(receipt.error).toContain('prices unavailable');
+  });
+
+  test('a new account is $150 cash with no positions', async () => {
+    mids = { ETH: '2000', BTC: '60000' };
+    const state = await hl.getHyperliquidState(true);
+    expect(state.usdcBalance).toBe(150);
+    expect(state.withdrawableUsd).toBe(150);
+    expect(state.realizedPnlUsd).toBe(0);
+    expect(state.positions).toEqual([]);
+    expect(state.ethMidPx).toBe(2000);
+  });
+
+  test('fills at the live mid, locks 5x margin, and marks to the new price', async () => {
+    const fill = await hl.executeHyperliquidPerpOrder({ coin: 'ETH', side: 'LONG', notionalUsd: 20 });
+    expect(fill).toMatchObject({ ok: true, mode: 'PAPER', coin: 'ETH-PERP', sizeCoins: 0.01, fillPx: 2000 });
+    expect((await hl.getHyperliquidState(true)).withdrawableUsd).toBe(146); // $4 margin locked
+
+    mids = { ETH: '2100', BTC: '60000' };
+    const marked = await hl.getHyperliquidState(true);
+    expect(marked.positions[0]).toMatchObject({ side: 'LONG', entryPx: 2000, markPx: 2100, unrealizedPnl: 1 });
+    expect(marked.usdcBalance).toBe(150); // cash; the +$1 is open PnL on top
+    expect(marked.withdrawableUsd).toBe(147);
+  });
+
+  test('refuses orders and moves larger than the free margin', async () => {
+    const big = await hl.executeHyperliquidPerpOrder({ coin: 'BTC', side: 'SHORT', notionalUsd: 5000 });
+    expect(big.ok).toBe(false);
+    expect(big.error).toContain('Insufficient margin');
+    const move = await hl.routeHyperliquidToPolymarket(500);
+    expect(move.ok).toBe(false);
+    expect(move.error).toContain('Insufficient Hyperliquid balance');
+  });
+
+  test('closing books realized PnL into cash and saves the ledger', async () => {
+    const close = await hl.executeHyperliquidPerpOrder({ coin: 'ETH', side: 'CLOSE', notionalUsd: 0 });
+    expect(close).toMatchObject({ ok: true, side: 'CLOSE', realizedPnlUsd: 1 });
+    const state = await hl.getHyperliquidState(true);
+    expect(state.usdcBalance).toBe(151);
+    expect(state.realizedPnlUsd).toBe(1);
+    expect(state.positions).toEqual([]);
+    expect(ledgerOnDisk()).toEqual({ cashUsd: 151, realizedPnlUsd: 1, positions: [] });
+  });
+
+  test('an order against an open position reduces it instead of opening a second one', async () => {
+    await hl.executeHyperliquidPerpOrder({ coin: 'ETH', side: 'LONG', notionalUsd: 42 }); // 0.02 ETH
+    await hl.executeHyperliquidPerpOrder({ coin: 'ETH', side: 'SHORT', notionalUsd: 21 }); // 0.01 ETH
+    const state = await hl.getHyperliquidState(true);
+    expect(state.positions).toHaveLength(1);
+    expect(state.positions[0]).toMatchObject({ side: 'LONG', sizeCoins: 0.01 });
+  });
+
+  test('moving funds debits paper cash, and reset returns to a fresh account', async () => {
+    const before = (await hl.getHyperliquidState(true)).usdcBalance;
+    expect((await hl.routeHyperliquidToPolymarket(10)).ok).toBe(true);
+    expect((await hl.getHyperliquidState(true)).usdcBalance).toBe(before - 10);
+
+    hl.resetHyperliquidPaperAccount();
+    const fresh = await hl.getHyperliquidState(true);
+    expect(fresh).toMatchObject({ usdcBalance: 150, realizedPnlUsd: 0, positions: [] });
+    expect(ledgerOnDisk()).toEqual({ cashUsd: 150, realizedPnlUsd: 0, positions: [] });
+  });
+});
+
+describe('Misheard trading words are corrected', () => {
+  // Each "heard" line is a real Whisper transcript of the spoken command, from the server benchmark
+  test('venue names and tickers come out spelled right on the lens', () => {
+    expect(fixMisheardTerms('Move $20 to Polymericate.')).toBe('Move $20 to Polymarket.');
+    expect(fixMisheardTerms('$50 from Hyperlink with Tapali Market.')).toBe('$50 from Hyperliquid Polymarket.');
+    expect(fixMisheardTerms('Short with coin $20 on hyperlink with')).toBe('Short bitcoin $20 on Hyperliquid');
+    expect(fixMisheardTerms('show me the light marks.')).toBe('show me the live odds.');
+    expect(fixMisheardTerms('Hyperliquid and Polymarket')).toBe('Hyperliquid and Polymarket'); // already right
+  });
+
+  test('misheard commands still become the right action', () => {
+    expect(parseVoiceIntent('Move $20 to Polymericate.')).toMatchObject({ type: 'ROUTE_FUNDS', amountUsd: 20, to: 'polymarket' });
+    expect(parseVoiceIntent('$50 from Hyperlink with Tapali Market.')).toMatchObject({
+      type: 'ROUTE_FUNDS',
+      amountUsd: 50,
+      from: 'hyperliquid',
+      to: 'polymarket',
+    });
+    expect(parseVoiceIntent('and $15 to Pali Market.')).toMatchObject({ type: 'ROUTE_FUNDS', amountUsd: 15 });
+    expect(parseVoiceIntent('Loop $20 to Pali Market')).toMatchObject({ type: 'ROUTE_FUNDS', amountUsd: 20 });
+    expect(parseVoiceIntent('open along on Bitcoin for $30.')).toMatchObject({
+      type: 'PLACE_PERP',
+      coin: 'BTC',
+      side: 'LONG',
+      notionalUsd: 30,
+    });
+    expect(parseVoiceIntent('at $10 on BTC 5 MinuteUp.')).toMatchObject({
+      type: 'PLACE_BET',
+      amountUsd: 10,
+      marketQuery: 'btc',
+      direction: 'UP',
+    });
+    expect(parseVoiceIntent('met $5 on BTC 5 minute town.')).toMatchObject({
+      type: 'PLACE_BET',
+      amountUsd: 5,
+      marketQuery: 'btc',
+      direction: 'DOWN',
+    });
+    expect(parseVoiceIntent('Show me the live mods.')).toEqual({ type: 'SHOW_ODDS' });
+  });
+
+  test('a real bet that mentions Polymarket is not mistaken for a transfer', () => {
+    expect(parseVoiceIntent('bet $10 on BTC up on Polymarket')).toMatchObject({ type: 'PLACE_BET', amountUsd: 10 });
+    expect(parseVoiceIntent('$10 on ETH down to Polymarket')).toMatchObject({ type: 'PLACE_BET', marketQuery: 'eth' });
   });
 });

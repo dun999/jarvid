@@ -34,7 +34,6 @@ export const G2WaveguidePanel: React.FC = () => {
       listCursor: s.listCursor,
       positionIndex: s.positionIndex,
       selectedPositionVenue: s.selectedPositionVenue,
-      isHlFundedOnChain: s.isHlFundedOnChain,
       hlBalanceUsd: s.hlBalanceUsd,
       hlWithdrawableUsd: s.hlWithdrawableUsd,
       realizedHlPnl: s.realizedHlPnl,

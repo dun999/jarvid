@@ -4,10 +4,6 @@ export function roundUsd(value: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-export function shortAddress(address: string): string {
-  return address ? `${address.slice(0, 6)}…${address.slice(-4)}` : 'not set';
-}
-
 export function formatSignedUsd(value: number): string {
   const r = roundUsd(value);
   return r >= 0 ? `+$${r.toFixed(2)}` : `-$${Math.abs(r).toFixed(2)}`;
@@ -21,69 +17,6 @@ export function formatSignedNumber(value: number): string {
 export function formatSignedPct(value: number): string {
   const r = roundUsd(value);
   return `${r >= 0 ? '+' : ''}${r.toFixed(2)}%`;
-}
-
-/**
- * Computes on-chain Hyperliquid total equity and withdrawable USDC while respecting
- * account abstraction mode (`default`/`disabled` vs `unifiedAccount`/`portfolioMargin`).
- *
- * On standard accounts, Perp (`clearinghouseState.marginSummary.accountValue`) and Spot
- * (`spotClearinghouseState` USDC) are segregated ledgers and sum cleanly.
- * On Unified Accounts / Portfolio Margin, Spot USDC backs Perp margin as a single shared
- * collateral pool, so naively summing `perpAccountValue + spotUsdc` or `withdrawable + spotAvail`
- * would double-count USDC.
- */
-export function computeHyperliquidOnChainBalances(params: {
-  perpAccountValue: number;
-  withdrawable: number;
-  spotUsdc: number;
-  spotHold: number;
-  unrealizedPnl: number;
-  userAbstraction?: string | null;
-}): {
-  totalOnChainUsd: number;
-  spotAvail: number;
-  withdrawableUsd: number;
-  isUnifiedAccount: boolean;
-} {
-  const perpAccountValue = Number.isFinite(params.perpAccountValue)
-    ? Math.max(0, params.perpAccountValue)
-    : 0;
-  const withdrawable = Number.isFinite(params.withdrawable) ? Math.max(0, params.withdrawable) : 0;
-  const spotUsdc = Number.isFinite(params.spotUsdc) ? Math.max(0, params.spotUsdc) : 0;
-  const spotHold = Number.isFinite(params.spotHold) ? Math.max(0, params.spotHold) : 0;
-  const unrealizedPnl = Number.isFinite(params.unrealizedPnl) ? params.unrealizedPnl : 0;
-
-  const spotAvail = Math.max(0, spotUsdc - spotHold);
-  const abstraction = String(params.userAbstraction || 'default');
-  const isUnifiedAccount = abstraction === 'unifiedAccount' || abstraction === 'portfolioMargin';
-
-  if (isUnifiedAccount) {
-    // Avoid double-counting shared USDC across spot & perp views while still supporting
-    // unified accounts where perpAccountValue reports 0 and collateral lives in spotUsdc.
-    const spotBackedEquity = Math.max(0, spotUsdc + unrealizedPnl);
-    const totalOnChainUsd = Math.max(perpAccountValue, spotBackedEquity);
-    const sharedAvail =
-      withdrawable > 0 && spotAvail > 0
-        ? Math.min(withdrawable, spotAvail)
-        : Math.max(withdrawable, spotAvail);
-    const withdrawableUsd = Math.max(0, Math.min(totalOnChainUsd, sharedAvail));
-    return {
-      totalOnChainUsd,
-      spotAvail,
-      withdrawableUsd,
-      isUnifiedAccount: true,
-    };
-  }
-
-  const totalOnChainUsd = Math.max(0, perpAccountValue + spotUsdc);
-  const withdrawableUsd = Math.max(0, Math.min(totalOnChainUsd, withdrawable + spotAvail));
-  return {
-    totalOnChainUsd,
-    spotAvail,
-    withdrawableUsd,
-    isUnifiedAccount: false,
-  };
 }
 
 /**

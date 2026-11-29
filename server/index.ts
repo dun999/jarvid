@@ -6,7 +6,7 @@ import { getLivePolymarketMarkets, resolvePolymarketMarketOutcome } from './poly
 import {
   executeHyperliquidPerpOrder,
   getHyperliquidState,
-  resetHyperliquidDemoSession,
+  resetHyperliquidPaperAccount,
   routeHyperliquidToPolymarket,
 } from './hyperliquid';
 import { transcribeAudioBuffer, warmUpWhisperInBackground } from './stt';
@@ -22,13 +22,11 @@ const SESSION_FILE = join(process.cwd(), '.cache', 'jarvid-session.json');
 interface SyncedPolymarketSnapshot {
   balanceUsd: number;
   realizedPnl: number;
-  realizedHlPnl: number;
   updatedAtMs: number;
   positions: PolymarketPosition[];
 }
 
 interface PersistedServerSession {
-  totalRoutedUsdInSession: number;
   syncedPolymarket: SyncedPolymarketSnapshot;
 }
 
@@ -36,7 +34,6 @@ function defaultPolymarketSnapshot(): SyncedPolymarketSnapshot {
   return {
     balanceUsd: 2.0,
     realizedPnl: 0,
-    realizedHlPnl: 0,
     updatedAtMs: 0,
     positions: [],
   };
@@ -92,7 +89,6 @@ function sanitizePositions(raw: unknown): PolymarketPosition[] {
 
 function loadServerSession(): PersistedServerSession {
   const defaults: PersistedServerSession = {
-    totalRoutedUsdInSession: 0,
     syncedPolymarket: defaultPolymarketSnapshot(),
   };
   try {
@@ -100,11 +96,6 @@ function loadServerSession(): PersistedServerSession {
     const parsed = JSON.parse(readFileSync(SESSION_FILE, 'utf8')) as Partial<PersistedServerSession>;
     const pm = parsed.syncedPolymarket;
     return {
-      totalRoutedUsdInSession:
-        typeof parsed.totalRoutedUsdInSession === 'number' &&
-        Number.isFinite(parsed.totalRoutedUsdInSession)
-          ? Math.max(0, roundUsd(parsed.totalRoutedUsdInSession))
-          : 0,
       syncedPolymarket: pm
         ? {
             balanceUsd:
@@ -114,10 +105,6 @@ function loadServerSession(): PersistedServerSession {
             realizedPnl:
               typeof pm.realizedPnl === 'number' && Number.isFinite(pm.realizedPnl)
                 ? roundUsd(pm.realizedPnl)
-                : 0,
-            realizedHlPnl:
-              typeof pm.realizedHlPnl === 'number' && Number.isFinite(pm.realizedHlPnl)
-                ? roundUsd(pm.realizedHlPnl)
                 : 0,
             updatedAtMs:
               typeof pm.updatedAtMs === 'number' && Number.isFinite(pm.updatedAtMs)
@@ -132,14 +119,14 @@ function loadServerSession(): PersistedServerSession {
   }
 }
 
-let { totalRoutedUsdInSession, syncedPolymarket } = loadServerSession();
+let { syncedPolymarket } = loadServerSession();
 
 function persistServerSession() {
   try {
     mkdirSync(dirname(SESSION_FILE), { recursive: true });
     writeFileSync(
       SESSION_FILE,
-      JSON.stringify({ totalRoutedUsdInSession, syncedPolymarket }, null, 2),
+      JSON.stringify({ syncedPolymarket }, null, 2),
       'utf8'
     );
   } catch {
@@ -147,14 +134,13 @@ function persistServerSession() {
   }
 }
 
+/** Paper equity: cash plus the open PnL of every paper perp. */
 function computeHlEquityFromSnapshot(hl: {
   usdcBalance: number;
-  positions: Array<{ isSimulatedFallback?: boolean; unrealizedPnl: number }>;
+  positions: Array<{ unrealizedPnl: number }>;
 }): number {
-  const simHlPnl = hl.positions
-    .filter((p) => p.isSimulatedFallback)
-    .reduce((sum, p) => sum + p.unrealizedPnl, 0);
-  return roundUsd(Math.max(0, hl.usdcBalance + simHlPnl));
+  const openPnl = hl.positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+  return roundUsd(Math.max(0, hl.usdcBalance + openPnl));
 }
 
 const corsHeaders = {
@@ -188,7 +174,7 @@ startTelegramPolling({
       hl.positions.length > 0
         ? hl.positions.map(
             (p) =>
-              `HL ${p.coin} ${p.side} ${p.leverage}x: ${formatSignedNumber(p.unrealizedPnl)} USD (${p.roePct.toFixed(1)}%)${p.isSimulatedFallback ? ' [SIM]' : ''}`
+              `HL ${p.coin} ${p.side} ${p.leverage}x: ${formatSignedNumber(p.unrealizedPnl)} USD (${p.roePct.toFixed(1)}%)`
           )
         : ['HL: No open perps'];
     const polyLines =
@@ -199,7 +185,7 @@ startTelegramPolling({
           )
         : ['PM: No active bets'];
     return [
-      `Unified Equity: $${unifiedUsd.toFixed(2)} (HL $${hlEquity.toFixed(2)} + PM $${polyEquity.toFixed(2)})`,
+      `Unified Equity (paper): $${unifiedUsd.toFixed(2)} (HL $${hlEquity.toFixed(2)} + PM $${polyEquity.toFixed(2)})`,
       `ETH $${hl.ethMidPx.toFixed(1)} | BTC $${hl.btcMidPx.toFixed(0)}`,
       ...hlLines,
       ...polyLines,
@@ -258,9 +244,6 @@ const server = Bun.serve({
             400
           );
         }
-        if (receipt.mode === 'ONCHAIN_TESTNET') {
-          totalRoutedUsdInSession = roundUsd(totalRoutedUsdInSession + amountUsd);
-        }
         // Credit server-side canonical Polymarket ledger immediately so multi-tab / Telegram stay in sync
         syncedPolymarket = {
           ...syncedPolymarket,
@@ -270,9 +253,9 @@ const server = Bun.serve({
         persistServerSession();
         const updatedState = await getHyperliquidState(true);
         const updatedHlEquity = computeHlEquityFromSnapshot(updatedState);
-        void sendTelegramReceipt('Cross-Venue Route Settled', [
+        void sendTelegramReceipt('Paper Route Settled', [
           `Amount: $${amountUsd.toFixed(2)} USDC (Hyperliquid -> Polymarket)`,
-          `Mode: ${receipt.mode} (${receipt.latencyMs}ms, $0.00 fee)`,
+          `Paper transfer, $0.00 fee`,
           `HL Equity: $${updatedHlEquity.toFixed(2)}`,
         ]);
         return jsonResponse({
@@ -312,19 +295,9 @@ const server = Bun.serve({
             400
           );
         }
-        if (typeof receipt.realizedPnlUsd === 'number' && Number.isFinite(receipt.realizedPnlUsd)) {
-          syncedPolymarket = {
-            ...syncedPolymarket,
-            realizedHlPnl: updatedState.isFundedOnChain
-              ? roundUsd(syncedPolymarket.realizedHlPnl + receipt.realizedPnlUsd)
-              : roundUsd(updatedState.realizedPnlUsd ?? syncedPolymarket.realizedHlPnl + receipt.realizedPnlUsd),
-            updatedAtMs: Date.now(),
-          };
-          persistServerSession();
-        }
-        void sendTelegramReceipt('Hyperliquid Perp Executed', [
+        void sendTelegramReceipt('Hyperliquid Paper Trade', [
           `${receipt.side} ${receipt.coin} (${receipt.sizeCoins} @ ~$${receipt.fillPx.toFixed(2)})`,
-          `Notional: $${receipt.notionalUsd.toFixed(2)} · Mode: ${receipt.mode}`,
+          `Notional: $${receipt.notionalUsd.toFixed(2)} · Paper fill at the live mid`,
           ...(typeof receipt.realizedPnlUsd === 'number' && Number.isFinite(receipt.realizedPnlUsd)
             ? [`Realized PnL: ${formatSignedNumber(receipt.realizedPnlUsd)} USD`]
             : []),
@@ -351,10 +324,6 @@ const server = Bun.serve({
                 typeof body.realizedPnl === 'number' && Number.isFinite(body.realizedPnl)
                   ? roundUsd(body.realizedPnl)
                   : syncedPolymarket.realizedPnl,
-              realizedHlPnl:
-                typeof body.realizedHlPnl === 'number' && Number.isFinite(body.realizedHlPnl)
-                  ? roundUsd(body.realizedHlPnl)
-                  : syncedPolymarket.realizedHlPnl,
               updatedAtMs: incomingTs,
               positions: sanitizePositions(body.positions),
             };
@@ -389,23 +358,17 @@ const server = Bun.serve({
       }
 
       if (url.pathname === '/api/hyperliquid/reset' && req.method === 'POST') {
-        const resetRes = await resetHyperliquidDemoSession(totalRoutedUsdInSession);
+        resetHyperliquidPaperAccount();
         syncedPolymarket = {
           balanceUsd: 2.0,
           realizedPnl: 0,
-          realizedHlPnl: 0,
           updatedAtMs: Date.now(),
           positions: [],
         };
-        totalRoutedUsdInSession = Math.max(
-          0,
-          roundUsd(totalRoutedUsdInSession - (resetRes.refundedUsd || 0))
-        );
         persistServerSession();
         const updatedState = await getHyperliquidState(true);
         return jsonResponse({
           ok: true,
-          refundedUsd: resetRes.refundedUsd,
           state: updatedState,
           portfolio: syncedPolymarket,
         });

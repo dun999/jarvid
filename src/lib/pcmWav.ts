@@ -37,6 +37,51 @@ export function computePcmRms(pcmBytes: Uint8Array): number {
   return Math.min(1, Math.sqrt(sumSq / sampleCount) * 3.2);
 }
 
+/**
+ * Cleans a push-to-talk clip before local Whisper. It trims the silence before and after the
+ * speech, because small Whisper models invent words in silence, and lifts quiet clips to a
+ * normal speaking level, because Whisper's input features depend on volume. Clips that are
+ * already loud keep their level.
+ */
+export function prepareSpeechForAsr(samples: Float32Array, sampleRate = 16000): Float32Array {
+  const frame = Math.max(1, Math.round(sampleRate * 0.02)); // 20 ms frames
+  const frameCount = Math.floor(samples.length / frame);
+  if (frameCount < 3) return samples;
+
+  const frameRms = new Float32Array(frameCount);
+  let maxRms = 0;
+  for (let f = 0; f < frameCount; f++) {
+    let sumSq = 0;
+    for (let i = f * frame; i < (f + 1) * frame; i++) sumSq += samples[i] * samples[i];
+    frameRms[f] = Math.sqrt(sumSq / frame);
+    if (frameRms[f] > maxRms) maxRms = frameRms[f];
+  }
+  if (maxRms < 1e-4) return samples; // digital silence: nothing to measure speech against
+
+  // Speech frames are above 10% of the loudest frame and a small absolute floor
+  const threshold = Math.max(maxRms * 0.1, 0.003);
+  let first = 0;
+  while (first < frameCount && frameRms[first] < threshold) first++;
+  let last = frameCount - 1;
+  while (last > first && frameRms[last] < threshold) last--;
+  const pad = Math.round(sampleRate * 0.25); // keep 250 ms around the speech for soft consonants
+  const trimmed = samples.subarray(
+    Math.max(0, first * frame - pad),
+    Math.min(samples.length, (last + 1) * frame + pad)
+  );
+
+  let peak = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const a = Math.abs(trimmed[i]);
+    if (a > peak) peak = a;
+  }
+  // Quiet clips go to a 0.7 peak; the gain is capped so near-silent noise is not blown up
+  const gain = peak > 0 && peak < 0.35 ? Math.min(0.7 / peak, 8) : 1;
+  const out = new Float32Array(trimmed.length);
+  for (let i = 0; i < trimmed.length; i++) out[i] = trimmed[i] * gain;
+  return out;
+}
+
 export function encodePcm16LeToWav(pcmBytes: Uint8Array, sampleRate = 16000): Uint8Array {
   const numChannels = 1;
   const bitsPerSample = 16;

@@ -7,7 +7,6 @@
     "dev": "bun run scripts/dev.ts",
     "dev:web": "bunx --bun vite --port 5173 --host 127.0.0.1",
     "dev:api": "bun run server/index.ts",
-    "setup:hl": "bun run scripts/setup-hl-demo.ts",
     "sim": "bun run scripts/sim.ts http://127.0.0.1:5173",
     "sim:headless": "bun run scripts/sim.ts --automation-port 9898 http://127.0.0.1:5173",
     "build": "bunx --bun tsc -b && bunx --bun vite build",
@@ -20,7 +19,6 @@
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "viem": "^2.23.0",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

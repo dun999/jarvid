@@ -1,7 +1,5 @@
-import React, { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import React from 'react';
 import { useJarvidStore } from '../store/jarvidStore';
-import { shortAddress } from '../lib/balanceMath';
 import { JarvidLogo } from './JarvidLogo';
 
 interface ArchitecturalFooterProps {
@@ -13,18 +11,8 @@ interface ArchitecturalFooterProps {
  * above the full-bleed copperplate alpine viaduct with zero dividing lines.
  */
 export const ArchitecturalFooter: React.FC<ArchitecturalFooterProps> = ({ onNavigate }) => {
-  const traderAddress = useJarvidStore((s) => s.hlTraderAddress);
   const setScreen = useJarvidStore((s) => s.setScreen);
   const resetDemo = useJarvidStore((s) => s.resetDemo);
-
-  const [copied, setCopied] = useState(false);
-  const shortAddr = shortAddress(traderAddress);
-
-  const handleCopy = () => {
-    void navigator.clipboard?.writeText(traderAddress);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
-  };
 
   const scrollTo = (id: string) => {
     onNavigate('studio');
@@ -49,19 +37,7 @@ export const ArchitecturalFooter: React.FC<ArchitecturalFooterProps> = ({ onNavi
             <div className="flex items-center gap-3 pt-1 text-[11px] text-[#8E8B82]">
               <span>© 2026 Jarvid</span>
               <span>·</span>
-              <button
-                type="button"
-                onClick={handleCopy}
-                title="Copy Hyperliquid Testnet wallet"
-                className="inline-flex items-center gap-1 font-mono-tabular transition-colors hover:text-[#141413] cursor-pointer"
-              >
-                <span>{shortAddr}</span>
-                {copied ? (
-                  <Check className="h-3 w-3 text-emerald-600" />
-                ) : (
-                  <Copy className="h-2.5 w-2.5" />
-                )}
-              </button>
+              <span>Paper trading on live prices</span>
             </div>
           </div>
 

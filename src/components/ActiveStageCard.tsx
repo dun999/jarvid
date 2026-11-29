@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, Check, ChevronDown, ChevronUp, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { formatSignedPct, formatSignedUsd, roundUsd, shortAddress } from '../lib/balanceMath';
+import { formatSignedPct, formatSignedUsd, roundUsd } from '../lib/balanceMath';
 import {
   computePortfolioTotals,
   describeTradeCall,
@@ -42,8 +42,6 @@ export const ActiveStageCard: React.FC = () => {
       pendingPerp: s.pendingPerp,
       isPerpInFlight: s.isPerpInFlight,
       markets: s.markets,
-      isHlFundedOnChain: s.isHlFundedOnChain,
-      hlRouterAddress: s.hlRouterAddress,
       hlBalanceUsd: s.hlBalanceUsd,
       hlWithdrawableUsd: s.hlWithdrawableUsd,
       realizedHlPnl: s.realizedHlPnl,
@@ -294,7 +292,7 @@ export const ActiveStageCard: React.FC = () => {
     );
   }
 
-  // 4. CONFIRM PERP (Hyperliquid Testnet Open / Close)
+  // 4. CONFIRM PERP (Hyperliquid paper Open / Close)
   else if (state.hudScreen === 'CONFIRM_PERP' && state.pendingPerp) {
     const { coin, side, notionalUsd, estPx } = state.pendingPerp;
     stageContent = (
@@ -307,10 +305,10 @@ export const ActiveStageCard: React.FC = () => {
                 : `${side} $${notionalUsd.toFixed(2)} ${coin}-PERP`}
             </span>
             <ArrowRight className="h-3.5 w-3.5 text-[#8E8B82]" />
-            <span className="font-mono-tabular text-[#66645C]">~${estPx.toFixed(2)} IOC</span>
+            <span className="font-mono-tabular text-[#66645C]">~${estPx.toFixed(2)} market</span>
           </div>
           <span className="font-mono-tabular text-xs text-[#7D7A70]">
-            {state.isHlFundedOnChain ? 'HL Testnet' : 'Paper Sim'}
+            Paper
           </span>
         </div>
 
@@ -330,7 +328,7 @@ export const ActiveStageCard: React.FC = () => {
             onClick={() => void state.confirmActiveAction()}
             className="rounded-full bg-[#141413] px-4 py-1.5 font-medium text-white hover:bg-[#2B2B28] disabled:opacity-50 cursor-pointer"
           >
-            {state.isPerpInFlight ? 'Signing…' : 'Execute'}
+            {state.isPerpInFlight ? 'Filling…' : 'Execute'}
           </button>
         </div>
       </div>
@@ -339,12 +337,11 @@ export const ActiveStageCard: React.FC = () => {
 
   // 5. POSITION DISAMBIGUATION PICKER (Lineless)
   else if (state.hudScreen === 'POSITION_PICKER') {
-    const hlPos = state.hlPositions[0];
     const polyPos = state.polyPositions[0];
 
     const options = [
       {
-        label: `Hyperliquid${hlPos?.isSimulatedFallback ? ' (Sim)' : ''}`,
+        label: 'Hyperliquid',
         right:
           state.hlPositions.length > 0 ? signUsd(totals.hlPnl) : `$${totals.hlEquity.toFixed(2)}`,
         onClick: () => state.selectPositionVenue('hyperliquid', true),
@@ -416,11 +413,6 @@ export const ActiveStageCard: React.FC = () => {
                       <span className="font-medium text-[#141413]">
                         {p.coin} {p.side} {p.leverage}x
                       </span>
-                      {p.isSimulatedFallback && (
-                        <span className="rounded bg-[#EAE7DF] px-1.5 py-0.5 font-mono-tabular text-[10px] text-[#6E6C64]">
-                          SIM
-                        </span>
-                      )}
                       <span className="font-mono-tabular text-[#8E8B82] truncate">
                         ${p.entryPx.toFixed(1)} → ${p.markPx.toFixed(1)}
                       </span>
@@ -511,7 +503,7 @@ export const ActiveStageCard: React.FC = () => {
       <div className="mx-auto max-w-xl px-4 py-1 space-y-1.5 text-xs">
         {bannerNode}
         <div className="flex items-center justify-between px-3 py-1.5">
-          <span className="text-[#66645C]">Hyperliquid Testnet</span>
+          <span className="text-[#66645C]">Hyperliquid</span>
           <span className="font-mono-tabular text-[#141413]">
             ${totals.hlEquity.toFixed(2)}{' '}
             <span className={totals.hlPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
@@ -642,7 +634,7 @@ export const ActiveStageCard: React.FC = () => {
         >
           <span>
             ETH ${state.ethMidPx.toFixed(0)} · BTC ${state.btcMidPx.toFixed(0)} ·{' '}
-            {state.isHlFundedOnChain ? 'On-Chain Testnet' : 'Paper Sim'}
+            Paper
             {state.telegramStatus?.configured ? ' · TG Live' : ''} · Activity ({state.logs.length})
           </span>
           {activityOpen ? (
@@ -656,10 +648,7 @@ export const ActiveStageCard: React.FC = () => {
           <div className="mt-3 rounded-2xl bg-[#EFECE4]/70 px-4 py-3 text-left text-[11px] font-mono-tabular text-[#5E5C55] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[#6E6C64]">
               <span>
-                {state.bridgeModeLabel} · {state.backendConnected ? 'API :5174' : 'Direct Read-Only'}
-              </span>
-              <span>
-                Router {shortAddress(state.hlRouterAddress)}
+                {state.bridgeModeLabel} · {state.backendConnected ? 'API :5174' : 'API offline'}
               </span>
               <button
                 type="button"
